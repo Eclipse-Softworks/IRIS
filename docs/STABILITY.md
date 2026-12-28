@@ -2,7 +2,7 @@
 
 > **IRIS 1.1.0-rc6 is a release candidate.** The version comes from
 > [Cargo.toml](../Cargo.toml). See [known issues](known-issues.md) for open
-> limitations and [the original language lock](current-language-lock.md)
+> limitations and [the original language lock](history/current-language-lock.md)
 > for the 1.0.0-rc1 baseline.
 
 The [RC6 verification guide](rc6-verification.md) describes how to test the current candidate and distinguish native execution from cross-compilation.

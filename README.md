@@ -4,7 +4,7 @@
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Compiler](https://img.shields.io/badge/compiler-LLVM%2023.1.1%20%2B%20SSA%20IR-blueviolet.svg)](docs/REQUIREMENTS.md)
-[![VS Code Extension](https://img.shields.io/badge/vscode--iris-1.1.0-007ACC.svg)](vscode-iris/README.md)
+[![VS Code Extension](https://img.shields.io/badge/vscode--iris-1.3.0-007ACC.svg)](vscode-iris/README.md)
 
 IRIS is a statically typed, dual-backend programming language designed to build, train, verify, deploy, and safely evolve intelligent, concurrent, and cyber-physical software inside a single toolchain.
 
@@ -63,7 +63,7 @@ IRIS unifies those layers around one frontend, one SSA IR, and explicit safety b
 
 ---
 
-## Standard Library (68 Modules)
+## Standard Library (67 Modules)
 
 Import any standard library module with `bring std.<module>`. Full API details are in [docs/stdlib-reference.md](docs/stdlib-reference.md).
 
@@ -71,9 +71,10 @@ Import any standard library module with `bring std.<module>`. Full API details a
 | --- | --- |
 | **AI, ML & Autonomy** | `adaptive`, `ais`, `llm`, `meta_learning`, `ml`, `nn`, `rl`, `stochastic`, `tensor`, `uncertainty` |
 | **Data, Math & Visualization** | `csv`, `dataframe`, `dataset`, `json`, `kv`, `math`, `sql`, `svg`, `table`, `termplot` |
-| **Collections & Core** | `bigint`, `bitset`, `buffer`, `collections`, `container`, `deque`, `fmt`, `heap`, `iter`, `log`, `queue`, `set`, `string`, `testing`, `time`, `unicode` |
+| **Collections & Core** | `bigint`, `bitset`, `buffer`, `collections`, `container`, `deque`, `fmt`, `heap`, `iter`, `log`, `queue`, `set`, `string`, `telemetry`, `testing`, `time`, `unicode` |
 | **Systems, Networking & Robotics** | `async`, `crypto`, `ffi`, `fs`, `http`, `http_server`, `net`, `os`, `path`, `pcap`, `ros2`, `serial`, `tls` |
-| **Reflection & Safety** | `meta`, `reflect`, `speculation` |
+| **Reflection & Safety** | `evolve`, `meta`, `reflect`, `speculation` |
+| **Windows & Graphics** | `ui`, `ui_designer`, `ui_document`, `ui_icons`, `ui_layout`, `ui_motion`, `ui_pickers`, `ui_protocol`, `ui_studio`, `ui_text`, `ui_theme`, `ui_views`, `ui_widgets` |
 
 ---
 
@@ -86,13 +87,13 @@ Install the self-contained compiler, `iris_ui_host`, bundled LLVM `23.1.1` toolc
 **Linux & macOS:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.sh | bash
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.ps1 | iex
+irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.ps1 | iex
 ```
 
 **Package Managers:**
@@ -249,6 +250,12 @@ The companion extension in [vscode-iris/](vscode-iris/README.md) integrates synt
 
 ---
 
+## Speed
+
+[benchmarks/game](benchmarks/game/README.md) has the ten programs of the Benchmarks Game at its own sizes, next to the unchanged C programs of that website. On one laptop with Windows, IRIS was faster than the fastest C program in all ten on 28 December 2026, in three of them by only about a tenth. Several of these programs win with an idea that C could use, too. In [16 smaller programs](benchmarks/clbg/README.md) on one thread, most take about as long as in C, and the slowest 3.6 times as long. The pages say how it was measured.
+
+---
+
 ## Testing & Verification
 
 ```powershell
@@ -267,22 +274,16 @@ cargo clippy --all-targets -- -D warnings
 
 ## Documentation
 
+[docs/README.md](docs/README.md) lists all documents. Most readers want one of these:
+
 | Document | Topic |
 | --- | --- |
-| [docs/getting-started.md](docs/getting-started.md) | Building, `iris doctor`, project scaffolding, and editor workflow |
-| [docs/direction.md](docs/direction.md) | Vision, priorities, and design rationale for IRIS |
-| [docs/language-reference.md](docs/language-reference.md) | Concise syntax, types, collections, concurrency, and CLI quick reference |
-| [Language book](docs/BOOK.md) · [Offline reader](docs/The-IRIS-Programming-Language.html) · [Build the book](docs/book/README.md) | Open the downloaded HTML in a browser for search, chapter navigation and copyable code. |
-| [docs/SPEC.md](docs/SPEC.md) | Formal language specification |
-| [docs/stdlib-reference.md](docs/stdlib-reference.md) | Standard library modules and functions |
-| [docs/governed-evolution.md](docs/governed-evolution.md) | 7 verification gates, safety constitutions, audit logs, and ORC hot-swapping |
-| [docs/embedded.md](docs/embedded.md) | Allocation-free microcontroller targets and proof manifests |
-| [docs/ml-backends.md](docs/ml-backends.md) | Dynamic ONNX Runtime, TensorFlow, and LibTorch loading |
-| [docs/metaprogramming-networking-llm.md](docs/metaprogramming-networking-llm.md) | `std.meta`, `std.net`, `std.http`, and `std.llm` |
-| [docs/ros2-build.md](docs/ros2-build.md) | Building and running the ROS 2 `rclcpp` bridge |
-| [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) | Host dependencies, LLVM 23.1.1, and MinGW/Linux/macOS setup |
-| [docs/STABILITY.md](docs/STABILITY.md) & [docs/known-issues.md](docs/known-issues.md) | Release-candidate stability policy and known limitations |
-| [docs/CHANGELOG.md](docs/CHANGELOG.md) | Release history and unreleased changes |
+| [Getting started](docs/getting-started.md) | Building, `iris doctor`, project scaffolding, and editor workflow |
+| [The book](docs/BOOK.md) | The language from the first program on, also as an [offline reader](docs/The-IRIS-Programming-Language.html) (download the HTML first) |
+| [Standard library](docs/stdlib-reference.md) and [specification](docs/SPEC.md) | Modules, functions, and the exact rules |
+| [Requirements](docs/REQUIREMENTS.md) | Host dependencies, LLVM 23.1.1, and MinGW/Linux/macOS setup |
+| [Stability](docs/STABILITY.md) and [known issues](docs/known-issues.md) | What may change, and what does not work yet |
+| [Changelog](docs/CHANGELOG.md) and [roadmap](docs/ROADMAP.md) | What changed, and what comes next |
 
 ---
 

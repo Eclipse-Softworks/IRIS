@@ -1,7 +1,5 @@
 # Cross-Language Code Genome Evolution: Architecture, Interop, and Autonomous Python Genomes
 
-**Author**: IRIS Core Architecture & Intelligent Systems Group  
-**Status**: Formal Research Specification & Architecture Document  
 **Target Platform**: IRIS C-ABI Shared Library (`cdylib`), Python 3.8–3.14+ Interop, Polyglot AST Synthesis  
 
 > **Status, checked against the source on 2026-12-23.** Part of this

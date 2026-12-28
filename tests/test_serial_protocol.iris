@@ -7,7 +7,7 @@
 // exactly the habit that produced 122 non-asserting files in this tree.
 //
 // Split into small functions rather than one long `main`. Type inference runs
-// after lowering (docs/architecture-vs-rustc.md), so a long function body gives
+// after lowering (docs/history/architecture-vs-rustc.md), so a long function body gives
 // it more opportunities to unify things it should not -- two defects found this
 // session only appeared once a body grew past a certain size.
 

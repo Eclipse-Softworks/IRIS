@@ -45,4 +45,4 @@ Executable replacement is staged separately from the installation of DLLs, tools
 
 ## Compatibility
 
-The [language specification](SPEC.md) describes ownership modes. The [API snapshot](stdlib-api.txt) covers registered modules and their source declarations. The API test uses the IRIS lexer and omits ordinary function bodies. Review implementation behavior separately with the standard library and corpus suites. The lexical caller inventory alone does not demonstrate that every input, result or backend was tested.
+The [language specification](../SPEC.md) describes ownership modes. The [API snapshot](../stdlib-api.txt) covers registered modules and their source declarations. The API test uses the IRIS lexer and omits ordinary function bodies. Review implementation behavior separately with the standard library and corpus suites. The lexical caller inventory alone does not demonstrate that every input, result or backend was tested.

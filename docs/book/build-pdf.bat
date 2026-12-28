@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0.." || exit /b 1
+cd /d "%~dp0..\.." || exit /b 1
 if /i "%~1"=="--latex" goto latex
 if not exist "docs\book\node_modules\markdown-it" (
   echo Run npm ci --prefix docs/book to enable the HTML and PDF reader build.
@@ -28,9 +28,9 @@ if %errorlevel% neq 0 (
 
 echo Building PDF (generating .tex then running XeLaTeX three times)...
 pandoc -s docs\BOOK.md -o "docs\The-IRIS-Programming-Language.tex" ^
-  --lua-filter=docs\pdf-filter.lua ^
-  --syntax-definition=docs\iris.xml ^
-  --syntax-highlighting=docs\iris-theme.theme ^
+  --lua-filter=docs\book\latex\pdf-filter.lua ^
+  --syntax-definition=docs\book\latex\iris.xml ^
+  --syntax-highlighting=docs\book\latex\iris-theme.theme ^
   --toc --toc-depth=1 ^
   --top-level-division=part -V book=true ^
   -V documentclass=book -V classoption=oneside ^

@@ -1,4 +1,4 @@
-//! Type-system milestones 4, 5 and 6 (docs/architecture-vs-rustc.md §4.2).
+//! Type-system milestones 4, 5 and 6 (docs/history/architecture-vs-rustc.md §4.2).
 //!
 //! 4. The source type checker's errors are the program's type errors: they
 //!    are reported whether or not lowering accepts the program, in place of

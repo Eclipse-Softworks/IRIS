@@ -3,7 +3,7 @@
 # IRIS Language Installer for Linux & macOS
 # ──────────────────────────────────────────────────────────────────────────
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.sh | bash
 #   bash install.sh [--version v1.1.0-rc6] [--dir ~/.iris] [--lightweight] [--no-modify-path] [--no-vscode] [-y]
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail

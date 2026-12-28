@@ -125,7 +125,7 @@ python benchmark.py photo1.jpg photo2.png photo3.webp --rounds 10 --capacity-byt
 
 The benchmark makes local HTTP requests against disposable databases and checks that every JPEG matches an uncached response. It models a byte-limited least recently used cache with the same key order and observed output sizes. This is a sequential microbenchmark. Timings vary with hardware, decoding cost and competing traffic. The bypass run includes Atlas overhead and runs first.
 
-On one Windows run with 10 passes over four repository PNGs at 320 px, a 32 KiB budget caused 30 renders versus 40 modeled for LRU. With enough space both needed just four renders. The inputs were `../../ui_studio_snapshot.png`, `../../ais_sentinel_snapshot.png`, `../navier_stokes/cavity_flow_streamlines.png` and `../chaotic_discovery/discovered_attractor_3d.png`. Source images are excluded from the archive.
+On one Windows run with 10 passes over four repository PNGs at 320 px, a 32 KiB budget caused 30 renders versus 40 modeled for LRU. With enough space both needed just four renders. The inputs were `../../ui_studio_snapshot.png`, `../ais_sentinel/snapshot.png`, `../navier_stokes/cavity_flow_streamlines.png` and `../chaotic_discovery/discovered_attractor_3d.png`. Source images are excluded from the archive.
 
 Use one process per database. Cache and advisor default to separate files under data. The service serializes updates, and status and review queries scan key history. There is no distributed coordination, remote deletion, high-availability failover or validated production throughput. Benchmark your workload before scaling.
 

@@ -730,9 +730,13 @@ def test_hkt_generics_and_cli_parsing() -> i64 effect alloc, io, throw {
     0
 }
 
+def temporary_folder() -> str effect alloc, io {
+    return env_var("TEMP") ?? env_var("TMPDIR") ?? "/tmp"
+}
+
 def test_end_to_end_offline_sweep_and_state_reload() -> i64 effect alloc, fs, io, net, random, thread, throw, time {
-    val state_dir = "C:/Users/Moon/.gemini/antigravity/brain/77312d71-0c64-478c-86a7-62661ea2150c/scratch/nc_test_state"
-    val json_file = "C:/Users/Moon/.gemini/antigravity/brain/77312d71-0c64-478c-86a7-62661ea2150c/scratch/nc_test_report.json"
+    val state_dir = temporary_folder() + "/iris_neural_cipher_state"
+    val json_file = temporary_folder() + "/iris_neural_cipher_report.json"
     val cfg = unwrap(
         parse_cli_args(
             list(

@@ -57,13 +57,6 @@ if (Test-Path $MsiIconSrc) {
     $MsiIconXml = "`n    <Icon Id=`"IrisIcon`" SourceFile=`"icon.ico`" />`n    <Property Id=`"ARPPRODUCTICON`" Value=`"IrisIcon`" />"
 }
 
-# Stdlib
-$StdlibSrc = Join-Path $Root "stdlib"
-if (Test-Path $StdlibSrc) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "stdlib") | Out-Null
-    Copy-Item "$StdlibSrc\*" (Join-Path $StageDir "stdlib") -Recurse -Force
-}
-
 # Examples
 $ExamplesSrc = Join-Path $Root "examples"
 if (Test-Path $ExamplesSrc) {
@@ -115,12 +108,6 @@ $MsiFile = "IRIS-${Version}-windows-x64.msi"
                          Permanent="no" Part="last" Action="set" System="no" />
           </Component>
 
-          <Directory Id="StdlibDir" Name="stdlib">
-            <Component Id="StdlibFiles" Guid="F5A6B7C8-D9E0-4F1A-2B3C-4D5E6F7A8B9C">
-              <File Id="io.iris" Source="stdlib\io.iris" />
-              <File Id="file.iris" Source="stdlib\file.iris" />
-            </Component>
-          </Directory>
         </Directory>
       </Directory>
     </StandardDirectory>
@@ -130,7 +117,6 @@ $MsiFile = "IRIS-${Version}-windows-x64.msi"
       <ComponentRef Id="License" />
       <ComponentRef Id="Readme" />
       <ComponentRef Id="PathEnv" />
-      <ComponentRef Id="StdlibFiles" />
     </Feature>
 
   </Package>

@@ -156,7 +156,6 @@ cat > "$RESOURCES_DIR/welcome.html" << EOF
 <code>/usr/local</code>:</p>
 <ul>
   <li><strong>iris</strong> — compiler, REPL, LSP, and DAP server</li>
-  <li><strong>stdlib</strong> — standard library modules</li>
   <li><strong>examples</strong> — example IRIS programs</li>
 </ul>
 <p>After installation, open a terminal and run:</p>

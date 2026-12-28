@@ -183,7 +183,7 @@ PublisherSupportUrl: https://github.com/{REPO}/issues
 PackageName: IRIS Language
 PackageUrl: https://github.com/{REPO}
 License: Apache-2.0
-LicenseUrl: https://github.com/{REPO}/blob/main/LICENSE
+LicenseUrl: https://github.com/{REPO}/blob/master/LICENSE
 ShortDescription: Compiled systems, AI/ML, and UI programming language with bundled LLVM toolchain, LSP, DAP, and REPL.
 Tags:
   - programming-language

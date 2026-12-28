@@ -1,14 +1,34 @@
-Tools for v1 automation:
+# Tools
 
-- `iris_diff_runner.py` — run a set of `.iris` files under interpreter and native backends and report diffs.
-- `iris_perf_gate.py` — run a benchmark repeatedly, record median baseline, and fail on regressions.
+## For development
 
-Usage examples:
+| Tool | What it does |
+|---|---|
+| `iris_diff_runner.py` | Runs programs natively and in the interpreter, and reports differences |
+| `iris_perf_gate.py` | Runs a benchmark several times and fails when it has become slower |
+| `difftest_reduce.py` | Makes a failing generated program smaller ([how to use it](../docs/CONTRIBUTING.md)) |
+| `sanitize_linux.sh` | The AddressSanitizer job of CI, in Docker |
+| `verify_learning.py` | Checks the course in `examples/` on both backends |
+| `verify_learning_scheduler.py`, `prepare_learning_robot.py` | Checks and data for the projects of these names |
+| `ros2/` | Builds and tests the ROS 2 bridge on Linux, and lets it talk with other ROS 2 programs |
+| `pcap_hunt.iris` | Searches a network recording for attacks |
 
-Windows PowerShell:
 ```powershell
-python tools\iris_diff_runner.py examples\hello.iris --iris target\debug\iris.exe
-python tools\iris_perf_gate.py benches\binary_search_bench.iris --iris target\debug\iris.exe --runs 5
+python tools/iris_diff_runner.py examples/01_basics/hello.iris --iris target/debug/iris.exe
+python tools/iris_perf_gate.py benches/binary_search_bench.iris --iris target/debug/iris.exe --runs 5
 ```
 
-Set `IRIS_BIN` to override the default `target\debug\iris.exe`.
+`IRIS_BIN` names another compiler than `target/debug/iris.exe`.
+
+## Demonstrations
+
+These are experiments, not part of the toolchain. All of them simulate; none is evidence
+about medicine, epidemics or real servers.
+
+| Folder | What it shows |
+|---|---|
+| `crunch/` | Three simulations in IRIS and a menu to start them: three stars, two galaxies, a wind tunnel |
+| `human_problems/` | An epidemic, a sequence alignment and a peptide search as calculations, in IRIS and Python |
+| `neural_dialogue/`, `conversational_evolution/` | Small language models and dialogue rules |
+| `llm_governor_loop.py` | A language model proposes a policy, the gates of `iris evolve` test it |
+| `benchmark_adaptive_gateway.py` | A simulated server under changing load, in Python |

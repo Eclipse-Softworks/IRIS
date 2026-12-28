@@ -1,6 +1,6 @@
 # IRIS Evidence-Graded Claims Audit
 
-This audit applies the grading standard in `.claude/skills/iris-claims/SKILL.md`:
+This audit uses these grades:
 - **Verified**: observed running end-to-end (including both native and interpreter backends where applicable).
 - **Tested**: automated unit or integration tests exist and pass, with scope/hardware limits stated inline.
 - **Present**: implemented in source, without end-to-end verification across all advertised configurations.
@@ -40,5 +40,5 @@ Every capability states its boundary **inline** in the same row.
 3. `docs/REQUIREMENTS.md`: Updated stale test count comment (`2,157 / 411 unit tests`) to `431 library unit tests via --lib; 229 integration test files in tests/`.
 4. `docs/BOOK.md`: Added inline TensorRT limit (`CLI invocation tested, not yet run where TensorRT is installed`) next to `--emit tensorrt`.
 5. `docs/architecture-vs-rustc.md`: Added status note in §3.2 reflecting that `CfgBorrowCheckerPass`, `DropElaborationPass`, `QueryEngine`, and `TypeArena` are now implemented while lazy post-IR monomorphisation remains future work.
-6. `.claude/skills/iris-claims/SKILL.md`: Updated ground-truth metrics (`26 standard passes`, `141 brace-variants`, `431 unit tests`, `229 integration test files`).
+6. Updated the ground-truth metrics (`26 standard passes`, `141 brace-variants`, `431 unit tests`, `229 integration test files`).
 

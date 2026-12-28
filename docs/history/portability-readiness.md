@@ -5,7 +5,7 @@
 > status page. The runtime object is now checked in and hash-validated; supported
 > native object emission uses LLVM-C; validated Windows MinGW builds link
 > directly with `ld.lld`; and `cargo check --all-targets` is an active gate.
-> Current limitations live in [known-issues.md](known-issues.md), while the
+> Current limitations live in [known-issues.md](../known-issues.md), while the
 > supported surface is in [current-language-lock.md](current-language-lock.md).
 
 **Date**: 2026-08-05

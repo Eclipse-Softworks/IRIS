@@ -18,7 +18,7 @@ npm test --prefix docs/book
 
 The build writes both files in `docs/`. It renders the PDF twice to obtain the chapter page numbers and checks that inserting them leaves the destinations unchanged. For an HTML-only build without a browser, run `npm run html --prefix docs/book`.
 
-On Windows, `docs\build-pdf.bat` runs the same build after dependency installation. The original Pandoc and XeLaTeX path remains available with `docs\build-pdf.bat --latex` or as a fallback without Node dependencies. It produces a different print layout.
+On Windows, `docs\book\build-pdf.bat` runs the same build after dependency installation. The original Pandoc and XeLaTeX path remains available with `docs\book\build-pdf.bat --latex` or as a fallback without Node dependencies. It produces a different print layout.
 
 ## Check examples
 

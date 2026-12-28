@@ -1,35 +1,3 @@
-Contributing to IRIS — notes for Linguist submissions
-=====================================================
-
-If you're updating the TextMate grammar, language metadata, or preparing another submission to GitHub Linguist, follow these steps to keep the process reproducible.
-
-Local preparation (recommended via Docker)
-1. Update the grammar source in this repository: `iris-tmLanguage/syntaxes/iris.tmLanguage.json`.
-2. Regenerate the unified diff for Linguist:
-
-```sh
-python tools/generate_iris_linguist_patch.py
-```
-
-3. Prepare a local checkout of `github-linguist/linguist` (fork if needed).
-4. Apply the generated patch to your local Linguist checkout (located in `tools/iris-linguist.patch`) and add the vendored grammar under `vendor/grammars/iris-tmLanguage`.
-
-Using Docker to run Linguist helpers (recommended)
-1. Build the helper image and run a container that mounts your local Linguist checkout (example helper included under `tools/linguist-docker/`).
-2. Inside the container, run:
-
-```sh
-bundle install
-script/update-ids
-# optionally: rake test
-```
-
-Notes
-- `script/update-ids` generates the `language_id` used by `languages.yml`; run it after adding your language block.
-- Forked PRs to Linguist will not run Actions until a repository maintainer approves and triggers them; be prepared to ask maintainers to "Approve and run" Actions for your PR.
-- Keep vendor licenses and README files with the grammar when vendoring.
-
-If you want me to run the Docker helper locally or create the patch for you, say so and I will proceed.
 # Contributing to IRIS
 
 Thank you for your interest in contributing to IRIS! This guide will help you get started.
@@ -54,12 +22,12 @@ This project follows the [Contributor Covenant Code of Conduct](CODE_OF_CONDUCT.
 1. **Fork the repository** on GitHub
 2. **Clone your fork** locally:
    ```bash
-   git clone https://github.com/<your-username>/iris.git
-   cd iris
+   git clone https://github.com/<your-username>/IRIS.git
+   cd IRIS
    ```
 3. **Add the upstream remote**:
    ```bash
-   git remote add upstream https://github.com/moon9t/iris.git
+   git remote add upstream https://github.com/Eclipse-Softworks/IRIS.git
    ```
 
 ## Development Setup
@@ -106,8 +74,8 @@ Use the one `target` folder. Do not clean while a build runs.
 # Run all tests
 cargo test
 
-# Run a specific test
-cargo test phase42
+# Run one test program
+cargo test --test par_for_parallel_range_loops
 
 # Run tests with output
 cargo test -- --nocapture
@@ -115,7 +83,7 @@ cargo test -- --nocapture
 
 ## Making Changes
 
-1. **Create a branch** from `main`:
+1. **Create a branch** from `master`:
    ```bash
    git checkout -b feature/my-feature
    # or
@@ -142,7 +110,7 @@ cargo test -- --nocapture
 1. **Update your branch** with the latest upstream changes:
    ```bash
    git fetch upstream
-   git rebase upstream/main
+   git rebase upstream/master
    ```
 
 2. **Push your branch** to your fork:
@@ -150,7 +118,7 @@ cargo test -- --nocapture
    git push origin feature/my-feature
    ```
 
-3. **Open a Pull Request** against `main` on the upstream repository.
+3. **Open a Pull Request** against `master` on the upstream repository.
 
 4. **Fill in the PR template** — describe what changed and why.
 
@@ -192,7 +160,7 @@ refactor: simplify IR lowering pass
 ### Test Organization
 
 - **Unit tests**: In each source file via `#[cfg(test)]` modules
-- **Integration tests**: In the `tests/` directory (`phase*.rs` files)
+- **Integration tests**: In the `tests/` directory, in Rust (`*.rs`) and in IRIS (`test_*.iris`)
 - **Example programs**: In `examples/` — should all run without errors
 
 ### Writing Tests
@@ -251,33 +219,21 @@ implementation. `tests/test_crypto_vectors.iris` and
 
 ## Project Structure
 
-```
-src/
-├── main.rs          # CLI entry point
-├── lib.rs           # Library root
-├── cli.rs           # Command-line interface
-├── compiler.rs      # Native compilation (LLVM)
-├── dap.rs           # Debug Adapter Protocol server
-├── debugger.rs      # Debugger core
-├── diagnostics.rs   # Error rendering
-├── error.rs         # Error types
-├── lsp.rs           # Language Server Protocol
-├── pkg.rs           # Package manager
-├── repl.rs          # Interactive REPL
-├── codegen/         # LLVM code generation
-├── interp/          # IR interpreter
-├── ir/              # Intermediate representation
-├── lower/           # AST → IR lowering
-├── parser/          # Lexer + parser
-├── pass/            # Optimization passes
-├── runtime/         # C runtime for native binaries
-└── stdlib/          # Built-in standard library modules
-
-stdlib/              # IRIS standard library (.iris files)
-tests/               # Integration tests
-examples/            # Example programs
-vscode-iris/         # VS Code extension
-```
+| Folder | What is in it |
+|---|---|
+| `src/` | The compiler: `parser`, `lower` (types, and from the syntax tree to IR), `ir`, `pass` (checks and optimizations), `codegen` (LLVM), `interp` (the interpreter), `runtime` (in C, for native programs), `stdlib` (the standard library, in IRIS) |
+| `crates/` | Libraries beside the compiler: the window host, TLS, governance and the interface for other languages |
+| `tests/` | Integration tests |
+| `examples/`, `projects/` | A course in ten stages, and whole programs |
+| `benches/`, `benchmarks/` | Small programs to measure the compiler, and comparisons with other languages |
+| `fuzz/` | Fuzz targets and their first inputs |
+| `docs/` | Documentation; [its index](README.md) |
+| `vscode-iris/` | The VS Code extension |
+| `installer/`, `packaging/`, `docker/` | Installers, package managers, and an image for Linux |
+| `registry/` | The package registry that `iris pkg` uses |
+| `scripts/`, `tools/` | Checks for CI and releases, and [tools for development](../tools/README.md) |
+| `bindings/` | Python package |
+| `linguist/` | Material to have IRIS recognized by GitHub |
 
 ## Areas Where Help is Welcome
 
@@ -291,4 +247,4 @@ vscode-iris/         # VS Code extension
 
 ## Questions?
 
-Open a [Discussion](https://github.com/moon9t/iris/discussions) on GitHub or file an issue if you're unsure about something. We're happy to help!
+Open a [Discussion](https://github.com/Eclipse-Softworks/IRIS/discussions) on GitHub or file an issue if you're unsure about something. We're happy to help!

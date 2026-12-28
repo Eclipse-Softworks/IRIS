@@ -278,7 +278,7 @@ pub def constrain_size(c: BoxConstraints, w: f64, h: f64) -> UiSize {
     }
 }
 
-/// Create the canonical dark IRIS Obsidian & Signal theme derived from `docs/iris-theme.theme`.
+/// Create the canonical dark IRIS Obsidian & Signal theme derived from `docs/book/latex/iris-theme.theme`.
 pub def obsidian_theme() -> UiTheme {
     return UiTheme {
         bg: rgb(30, 30, 30),

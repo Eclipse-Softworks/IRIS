@@ -90,7 +90,7 @@ The release job requires both. The native smoke matrix runs Linux x64 and
 ARM64, Windows x64 and macOS ARM64. For a native support claim on additional
 platforms, run the host smoke and installer on those systems too. Cross-target
 object checks verify target triples, formats and machine types only.
-The [RC5 workload guide](rc5-verification.md) describes the paired timing
+The [RC5 workload guide](history/rc5-verification.md) describes the paired timing
 method. For RC6 compare the previous runtime source with the new one using
 the --baseline option. Keep measurements with competing jobs separate from
 quiet runs.

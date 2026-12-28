@@ -708,7 +708,7 @@ def test_safety_override_and_active_inference() -> i64 effect fs, io, alloc, thr
 }
 
 def test_pomdp_persistence_roundtrip() -> i64 effect fs, io, alloc, throw {
-    val tmp_dir = "projects/ais_sentinel/.iris/test_state"
+    val tmp_dir = (env_var("TEMP") ?? env_var("TMPDIR") ?? "/tmp") + "/iris_ais_sentinel_state"
     val eng0 = init_pilot_engine("")
     val saved = save_pilot_engine(eng0, tmp_dir)
     assert(is_ok(saved))

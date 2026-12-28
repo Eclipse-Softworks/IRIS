@@ -4,7 +4,7 @@
 //! flow down into its control-flow graph; IRIS has lowered first and re-derived
 //! types from the CFG afterwards, which is how a binding's annotation came to
 //! be ignored (`val z: i32 = a` kept `a`'s `i64`) and an integer argument
-//! reached an `f64` parameter unconverted. See docs/architecture-vs-rustc.md.
+//! reached an `f64` parameter unconverted. See docs/history/architecture-vs-rustc.md.
 //!
 //! HIR construction (`src/hir`) runs first: it resolves every value name and
 //! registers every expression. This pass types that HIR and its report is

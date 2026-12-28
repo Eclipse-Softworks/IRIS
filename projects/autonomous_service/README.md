@@ -4,7 +4,7 @@ An autonomic, self-governing microservice demonstrator written in native IRIS an
 
 ## Architecture & Concepts
 
-This service demonstrates the autonomic computing principles outlined in [Production-Grade Evolving Software Specification](../../docs/production-grade-evolving-software.md):
+This service demonstrates the autonomic computing principles outlined in [Production-Grade Evolving Software Specification](../../docs/research/production-grade-evolving-software.md):
 
 1. **MAPE-K Autonomic Loop**:
    - **Monitor**: Continuous sampling of real-time telemetry (P50, P95, P99 latency, HTTP status distribution, queue depth).

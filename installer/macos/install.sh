@@ -3,7 +3,7 @@
 # IRIS Language Installer for macOS
 # ──────────────────────────────────────────────────────────────────────────
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/macos/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/macos/install.sh | bash
 #   # or
 #   bash install.sh
 #
@@ -138,25 +138,6 @@ add_to_path() {
     fi
 
     export PATH="$BIN_DIR:$PATH"
-}
-
-# ── Install stdlib ────────────────────────────────────────────────────────
-install_stdlib() {
-    local script_dir
-    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    local stdlib_src=""
-
-    if [[ -d "$script_dir/stdlib" ]]; then
-        stdlib_src="$script_dir/stdlib"
-    elif [[ -d "$script_dir/../../stdlib" ]]; then
-        stdlib_src="$script_dir/../../stdlib"
-    fi
-
-    if [[ -n "$stdlib_src" ]]; then
-        mkdir -p "$INSTALL_DIR/stdlib"
-        cp -R "$stdlib_src"/* "$INSTALL_DIR/stdlib/" 2>/dev/null || true
-        ok "Installed stdlib to $INSTALL_DIR/stdlib"
-    fi
 }
 
 # ── Install examples ─────────────────────────────────────────────────────

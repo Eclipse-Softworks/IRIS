@@ -12,6 +12,29 @@ build time, and none is linked into your binary.
 | TensorFlow | `dlopen` on first use | nothing | `tensorflow.dll` / `libtensorflow.so` on the library path |
 | LibTorch | C-ABI plugin, `dlopen`ed | nothing | `iris_torch_plugin` + LibTorch on the library path |
 
+What works with each of them, natively and in the interpreter:
+
+| Library | What works | Limits |
+|---|---|---|
+| ONNX Runtime | Several inputs and outputs, numeric results of any type, use from several threads | Inputs are 32-bit floats; CPU only |
+| TensorFlow | SavedModels with variables, several inputs and outputs by name, use from several threads | Inputs are 32-bit floats; only the signature `serving_default`, or else the first one |
+| LibTorch | TorchScript models, several inputs and outputs, training by gradient descent on the mean squared error | The plugin has to be compiled once against your LibTorch; training uses the first output and the first target |
+
+A program loads a model, gives it the numbers row by row with their shape, and gets the same back:
+
+```iris
+bring std.ml
+
+def main() -> i64 {
+    val model = onnx_load("model.onnx")
+    val input = tensor_pair([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3]) // 2 rows of 3
+    val output = onnx_run(model, input)
+    println(to_str(output)) // without data or shape, the run has failed
+    onnx_free(model)
+    return 0
+}
+```
+
 If a backend is missing, the corresponding IRIS functions fail with a clear
 message at the point of use. Programs that never call into ML are unaffected —
 they do not reference the libraries at all.
@@ -113,11 +136,30 @@ cargo test --test ml_libraries -- --ignored
 
 LibTorch also needs Clang and, on Windows, the MSVC build tools: the test builds the
 plugin and a small C++ program that writes the TorchScript models. These versions were
-tested on Windows. On Linux and macOS the tests look in `/usr/local/lib` last, and have
-not been run there.
+tested on Windows. On Linux only the ONNX tests run, on GitHub, with ONNX Runtime 1.32.0.
+On macOS nothing has been run with these libraries. On both, the tests look in
+`/usr/local/lib` last. No test measures speed or uses a GPU.
 
 To run the tests of one library only, give the start of their names, for example
 `cargo test --test ml_libraries -- --ignored tensorflow`.
+
+## When something does not work
+
+- **"ONNX Runtime not found":** the library is in none of the places above. Run
+  `iris setup ml`, or put it into one of them.
+- **A model does not load on Windows, although ONNX Runtime does:** the message says
+  `Current ORT Version is: 1.17`. That is the old copy of Windows 11. Install a current one.
+- **"LibTorch plugin (iris_torch_plugin) not found":** build the plugin once, and put it on
+  the library search path together with the libraries of LibTorch.
+
+## The files
+
+| File | Purpose |
+|---|---|
+| `src/runtime/iris_ml_dynload.h` | Finds and loads ONNX Runtime and TensorFlow |
+| `src/runtime/onnx_shim.c`, `tf_shim.c` | Turn IRIS tensors into the library's and back |
+| `src/runtime/pytorch_shim.cpp` | The LibTorch plugin |
+| `src/runtime_bindings.rs` | The same calls for the interpreter |
 
 ## Vendored headers
 

@@ -71,5 +71,5 @@ mean that unrestricted self-modification is intrinsically correct or safe.
 
 The public claim should remain: **broad, tested feature coverage with explicit
 deployment boundaries**. For current operational limits see
-[`known-issues.md`](known-issues.md); for syntax and semantics see
-[`SPEC.md`](SPEC.md).
+[`known-issues.md`](../known-issues.md); for syntax and semantics see
+[`SPEC.md`](../SPEC.md).

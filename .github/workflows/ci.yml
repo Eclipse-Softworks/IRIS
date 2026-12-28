@@ -76,6 +76,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - name: Test benchmark collection and regression alerts
         run: python3 .github/scripts/test_benchmarks.py
+      - name: Check the links in the documents
+        run: python3 scripts/check_links.py
 
   clippy:
     name: Clippy
