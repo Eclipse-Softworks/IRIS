@@ -65,21 +65,23 @@ ball that lies still. For a moving one the finder alone is slightly steadier, be
 each bounce; what tracking gives there is the number. "Balls found" counts every ball of which at least half can be
 seen, also while it is coming in.
 
-**The window,** 60 seconds of the demonstration. A camera adds the waiting for its picture and taking it in:
+**The window,** 60 seconds of the demonstration, and 60 seconds with the camera of a laptop on 28 December 2026. That
+camera gave 15 pictures a second, and the window kept drawing in between:
 
-| | |
-| --- | --- |
-| **D.** From the camera's hand-over to new places | 1.94 ms (95% below 2.39, longest 3.64) |
-| of this: finding / tracking | 1.88 / 0.06 ms |
-| **E.** Pictures a second | 63.2 |
-| One step of the window, with drawing | 13.7 ms (95% below 15.1) |
-| Processor, all 8 cores are 100% | 5.3% on average, 6.3% in the busiest second |
-| Memory | 39 MB on average, 41 MB at most |
+| | Demonstration | Camera |
+| --- | --- | --- |
+| **D.** From the camera's hand-over to new places | 1.94 ms (95% below 2.39, longest 3.64) | 11.56 ms (95% below 19.08, longest 20.57) |
+| of this: waiting for the picture / taking it in | - | 7.38 / 0.36 ms |
+| of this: finding / tracking | 1.88 / 0.06 ms | 3.79 / 0.04 ms |
+| **E.** Pictures a second | 63.2 | 14.9 |
+| One step of the window, with drawing | 13.7 ms (95% below 15.1) | 7.0 ms (95% below 10.4) |
+| Processor, all 8 cores are 100% | 5.3% on average, 6.3% in the busiest second | 3.4% on average, 4.9% in the busiest second |
+| Memory | 39 MB on average, 41 MB at most | 49 MB on average, 56 MB at most |
 
 ## Limits
 
-- **No real camera was used for these figures.** With a camera, add the time that it needs to take a picture and hand it
-  over: the program cannot see that part. Nobody knows the true places there, so only times and load are measured.
+- **The comparison with the truth used drawn pictures only.** With a camera nobody knows the true places, so only times and
+  load are measured. Add the time that the camera needs to take a picture and hand it over: the program cannot see that part.
 - The noise, the blur and the cluttered wall are drawn too. Real pictures have reflections, shadows and motion blur, and will be harder.
 - It works on a picture of 192 by 108 points, so a ball must be about 4% to 27% of the width. The sliders change this.
 - It sees outlines, not things: a clock, a wheel or a printed circle counts as well. A ball seen as a clear ellipse does not.
