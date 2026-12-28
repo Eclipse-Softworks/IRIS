@@ -1,5 +1,5 @@
 // A small scripted dialogue: every intent has one fixed reply. Nothing here
-// learns or evolves; evolve_conversation.py next to this file does the search.
+// learns or evolves.
 
 const FALLBACK: str = "I am listening intently to your thoughts."
 
