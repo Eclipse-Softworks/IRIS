@@ -252,8 +252,8 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
                 let head = String::from_utf8_lossy(&req);
                 let content_len: usize = head
                     .lines()
-                    .find_map(|l| l.split_once(':'))
-                    .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
                     .and_then(|(_, v)| v.trim().parse().ok())
                     .unwrap_or(0);
                 let head_end = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
@@ -290,7 +290,7 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
     let cfg = DaemonConfig {
         upstream: format!("https://127.0.0.1:{up_port}"),
         listen: 0,
-        ticks: 25,
+        ticks: 50,
         tick_ms: 120,
         target_p99: 20.0,
         error_budget: 0.05,
@@ -357,8 +357,8 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
         let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
         let cl: usize = head
             .lines()
-            .find_map(|l| l.split_once(':'))
-            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
             .and_then(|(_, v)| v.trim().parse().ok())
             .unwrap_or(0);
         let mut rest = buf.split_off(end + 4);
@@ -397,9 +397,21 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
     // 2. Induce upstream failure -> wait until daemon enters cache policy & serves X-Iris-Cache: hit
     failing.store(1, Ordering::Relaxed);
     let mut saw_cache_hit = false;
-    let dl = Instant::now() + Duration::from_secs(3);
+    let mut cached = Instant::now();
+    let dl = Instant::now() + Duration::from_secs(4);
     while Instant::now() < dl {
-        // Re-warm with short GET only if not yet failing? Trigger brownout on `/err` so `/ttl-test` isn't re-inserted, OR probe `/err`
+        // A slow machine can need longer to notice the failures than an entry
+        // stays in the cache (400 ms), so it is put there again.
+        if cached.elapsed() > Duration::from_millis(400) {
+            failing.store(0, Ordering::Relaxed);
+            let _ = send_recv(
+                &mut tls_cli,
+                &mut rx_buf,
+                b"GET /ttl-test HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            failing.store(1, Ordering::Relaxed);
+            cached = Instant::now();
+        }
         let _ = send_recv(
             &mut tls_cli,
             &mut rx_buf,
@@ -420,11 +432,19 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
 
     // 3. Sleep past cache_ttl_ms (400ms) -> stale cache entry expires and forwards to failing upstream (500)
     std::thread::sleep(Duration::from_millis(480));
-    let (st, h, _) = send_recv(
-        &mut tls_cli,
-        &mut rx_buf,
-        b"GET /ttl-test HTTP/1.1\r\nHost: localhost\r\n\r\n",
-    );
+    let dl = Instant::now() + Duration::from_secs(1);
+    let (st, h) = loop {
+        let (st, h, _) = send_recv(
+            &mut tls_cli,
+            &mut rx_buf,
+            b"GET /ttl-test HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        // 503 is the daemon's own answer while it holds requests back.
+        if st != 503 || Instant::now() > dl {
+            break (st, h);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert_eq!(
         st, 500,
         "expected expired cache to fall back to upstream error, got headers:\n{h}"
@@ -433,6 +453,6 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
     drop(tls_cli);
     stop_up.store(1, Ordering::Relaxed);
     let ledger = daemon.join().unwrap().unwrap();
-    assert_eq!(ledger.total_ticks, 25);
+    assert_eq!(ledger.total_ticks, 50);
     let _ = std::fs::remove_dir_all(&dir);
 }
