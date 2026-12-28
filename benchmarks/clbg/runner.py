@@ -1307,7 +1307,7 @@ def main() -> int:
     args = parser.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    iris_bin = find_iris(args.iris_bin)
+    iris_bin = find_iris(os.path.abspath(args.iris_bin) if args.iris_bin else None)
     clang_bin = find_clang()
     hw = get_hardware_info()
     mask = parse_affinity_mask(args.affinity)

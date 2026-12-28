@@ -291,13 +291,13 @@ Let the same tool update or remove IRIS, so that its records stay right:
 The installer puts the same files into `.iris` in your home folder. It needs no administrator rights. On Windows, in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.ps1 | iex
+irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.ps1 | iex
 ```
 
 On macOS and Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/main/installer/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.sh | bash
 ```
 
 Without a version it takes the newest finished release. To choose one, save the script and pass its tag: `.\install.ps1 -Version v1.1.0-rc6`, or `bash install.sh --version v1.1.0-rc6`. The tag has to be on the project's releases page. A download whose checksum does not match is not installed.
@@ -3618,7 +3618,26 @@ def main() -> i64 {
 
 Take a number out of a list before the inner loop, as here. Every index into a list is checked, and a check in the inner loop keeps it at one number at a time.
 
-[`benchmarks/game`](../benchmarks/game/README.md) has the ten programs of the Benchmarks Game at its own sizes, next to the C programs of that website. [`benchmarks/official`](../benchmarks/official/README.md) compares smaller programs in IRIS, C, Rust, Go, JavaScript and Python. Run them on your own computer before you rely on a number: results differ between machines.
+#### IRIS Next to C
+
+[`benchmarks/game`](../benchmarks/game/README.md) has the ten programs of the Benchmarks Game at its own sizes, next to the unchanged C programs of that website. These are the times of the whole programs on a laptop with eight cores and Windows, on 28 December 2026:
+
+| Program | What it does | IRIS | Fastest C program |
+|---|---|--:|--:|
+| `fannkuchredux` | Flip the numbers of every permutation of 12 | 0.55 s | 0.62 s |
+| `nbody` | Move the sun and four planets, 50 million steps | 1.17 s | 1.30 s |
+| `spectralnorm` | Largest singular value of a matrix, 5,500 rows | 0.04 s | 0.06 s |
+| `mandelbrot` | Picture with 16,000 by 16,000 points | 0.23 s | 0.25 s |
+| `fasta` | Write 250 MB of DNA | 0.12 s | 0.57 s |
+| `knucleotide` | Count pieces in 250 MB of DNA | 1.33 s | 1.94 s |
+| `revcomp` | Turn 1 GB of DNA around | 0.39 s | 0.51 s |
+| `regexredux` | Search and replace in 50 MB of text | 0.28 s | 0.61 s |
+| `pidigits` | 10,000 digits of pi | 0.33 s | 0.44 s |
+| `binarytrees` | Build and count trees up to depth 21 | 0.36 s | 0.45 s |
+
+`mandelbrot`, `nbody` and `fannkuchredux` are only about a tenth faster than C. Several programs win with an idea that the C programs could use, too. So the table says what IRIS programs can reach, not that IRIS is a faster language than C. It is not a result of the Benchmarks Game, which measures on another computer.
+
+In short programs without threads or vectors, IRIS is mostly close to C and Rust. Records that change all the time are the exception: they took four times as long as in C. [`benchmarks/official`](../benchmarks/official/README.md) shows such programs in IRIS, C, Rust, Go, JavaScript and Python. Run them on your own computer before you rely on a number.
 
 ---
 
@@ -3889,7 +3908,7 @@ The `;` may be left out at the end of a line, before a `}`, and after a loop, `i
 
 ### Embedded Standard Library (`bring std.<module>`)
 
-IRIS ships **66 embedded `.iris` modules** (**67** import names in `STDLIB_MODULE_NAMES`, where `std.tensorx` aliases `std.tensor`). See [Standard Library Reference](stdlib-reference.md) for every function signature.
+IRIS ships **67 embedded `.iris` modules** (**68** import names in `STDLIB_MODULE_NAMES`, where `std.tensorx` aliases `std.tensor`). See [Standard Library Reference](stdlib-reference.md) for every function signature.
 
 | Domain | Modules |
 |---|---|
