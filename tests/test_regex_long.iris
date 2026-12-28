@@ -16,14 +16,43 @@ def letters(kinds: &list<str>, n: i64, start: i64) -> str {
 def told(pattern: &str, text: &str) -> str {
     val found = regex_find_all(pattern, text)
     var size = 0
-    for part in found { size = size + len(part) }
+    for part in found {
+        size = size + len(part)
+    }
     val n = len(found)
-    val ends = if n == 0 { "" } else { slice(found[0], 0, 12) + " .. " + slice(found[n - 1], 0, 12) }
+    val ends = if n == 0 {
+        ""
+    } else {
+        slice(found[0], 0, 12) + " .. " + slice(found[n - 1], 0, 12)
+    }
     val changed = regex_replace_all(pattern, text, "<>")
     return f"{pattern}: {n} of {size} [{ends}] {len(changed)} {slice(changed, 0, 24)}"
 }
 
+// From about a million characters on, several threads search a text, each a part of it. A
+// match may lie across two parts, and one match can decide where all later ones begin.
+def test_in_parts() {
+    val line = "ab<cd|ef|gh>||xy é世 |1|2||3|"
+    val text = repeat(line, 40000)
+    assert(
+        len(regex_find_all("\\|[^|][^|]*\\|", text))
+            == 40000 * len(regex_find_all("\\|[^|][^|]*\\|", line)),
+    )
+    assert(regex_replace_all("<[^>]*>", text, "") == repeat("ab||xy é世 |1|2||3|", 40000))
+    assert(regex_replace_all("é世", text, "e") == repeat("ab<cd|ef|gh>||xy e |1|2||3|", 40000))
+    // One match for each two of an endless row, and a single one over everything.
+    val same = repeat("a", 1500001)
+    assert(len(regex_find_all("aa", same)) == 750000)
+    assert(len(regex_replace_all("aa", same, "b")) == 750001)
+    assert(regex_replace_all("a+", same, "all") == "all")
+    assert(regex_replace_all("b", same, "c") == same)
+    // The first quote pairs with the second, however far apart they are.
+    val far = repeat("x", 700000)
+    assert(regex_replace_all("\"[^\"]*\"", "\"" + far + "\"y\"" + far + "\"", "-") == "-y-")
+}
+
 def main() -> i64 {
+    test_in_parts()
     val patterns = [
         "abc",
         "a*",
