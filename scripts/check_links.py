@@ -28,9 +28,12 @@ def anchors(path):
 
 
 def main():
-    listed = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "*.md"], cwd=ROOT,
-                            capture_output=True, text=True, check=True).stdout.split("\n")
-    files = [ROOT / name for name in listed if name and (ROOT / name).exists()]
+    # Only what belongs to the repository counts: readers do not have the other files of this folder.
+    listed = subprocess.run(["git", "ls-files", "-coz", "--exclude-standard"], cwd=ROOT,
+                            capture_output=True, encoding="utf-8", check=True).stdout.split("\0")
+    there = {ROOT / name for name in listed if name and (ROOT / name).exists()}
+    files = sorted(path for path in there if path.suffix == ".md")
+    there |= {folder for path in there for folder in path.parents}
     dead = links = 0
     for page in files:
         text = page.read_text(encoding="utf-8")
@@ -42,7 +45,7 @@ def main():
             links += 1
             name, _, anchor = unquote(target).partition("#")
             goal = (page.parent / name).resolve() if name else page
-            if not goal.exists() or ROOT not in [goal, *goal.parents]:
+            if goal not in there:
                 reason = "no such file"
             elif anchor and goal.suffix == ".md" and anchor not in anchors(goal):
                 reason = "no such heading"
