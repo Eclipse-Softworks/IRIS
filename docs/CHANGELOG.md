@@ -60,6 +60,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **`atomic` holds every type of number,** and `atomic_add` stops with E0409 when a sum does not fit.
 - **Line charts have axes:** grid lines at round values, x values, and `x_label` for their name.
 - **Errors in short loops have a line again.** In native code, an index out of bounds in a loop that the compiler had unrolled was reported without its position.
+- **What a file gets through `pub bring` comes before the built-ins at any depth.** When a brought file called a function that reached it through two or more `pub bring`s, a built-in of the same name was meant instead: a call with a different number of arguments was refused (E0109), and one with the same number called the built-in without a word. If several files offer the name, the nearest one is meant, then the one brought first; it was the one with the longest file name. **This changes results** where a program got the built-in by mistake: with `std.ais` passed on, `clamp` is that module's, which leaves NaN as it is. To keep the built-in, bring the file with the other function without `pub` ([related](known-issues.md), #327).
 
 ### Limits lifted, and faster record fields (2026-12-26)
 

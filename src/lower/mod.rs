@@ -1280,6 +1280,21 @@ pub(crate) fn builtin_name_hidden(from_fn: &str, name: &str, candidate: &str) ->
     })
 }
 
+/// The files, by what their items' full names begin with, that code in the
+/// function `from_fn` can mean one of by the bare name `name`, the first one
+/// first. For a builtin's name in a brought module these are the module and
+/// those in its sight; the longest name was taken, not the nearest module's.
+pub(crate) fn files_to_search(from_fn: &str, name: &str) -> Vec<String> {
+    let module = typeck::is_builtin_call_name(name).then(|| module_of_fn(from_fn));
+    if let Some(here) = module.flatten() {
+        let brings = CURRENT_MODULE_BRINGS.with(|m| m.borrow().get(&here).cloned());
+        return std::iter::once(here)
+            .chain(brings.into_iter().flatten())
+            .collect();
+    }
+    CURRENT_BRING_PREFIXES.with(|p| p.borrow().last().cloned().unwrap_or_default())
+}
+
 fn clear_current_brings() {
     CURRENT_BRING_PREFIXES.with(|p| {
         p.borrow_mut().pop();
@@ -3229,37 +3244,29 @@ impl<'m> Lowerer<'m> {
             return name.to_string();
         }
         let hidden = |candidate: &str| builtin_name_hidden(&from_fn, name, candidate);
-        let resolved = CURRENT_BRING_PREFIXES.with(|prefixes_stack| {
-            if let Some(prefixes) = prefixes_stack.borrow().last() {
-                for prefix in prefixes.iter() {
-                    let candidate = format!("{}__{}", prefix, name);
-                    if hidden(&candidate) {
-                        continue;
-                    }
-                    // A non-`pub` item of a brought module is not reachable by
-                    // its unqualified name from another module. The defining
-                    // module's own references were rewritten to the mangled name
-                    // during the merge, so they do not come through here and are
-                    // unaffected. See known-issues #13.
-                    if CURRENT_PRIVATE_ITEMS.with(|p| p.borrow().contains(&candidate)) {
-                        continue;
-                    }
-                    if self.fn_sigs.contains_key(&candidate)
-                        || self.mono_sigs.borrow().contains_key(&candidate)
-                        || self.generic_fns.contains_key(&candidate)
-                        || self.const_defs.contains_key(&candidate)
-                        || self.module.struct_def(&candidate).is_some()
-                        || self.module.enum_def(&candidate).is_some()
-                        || self.module.type_alias(&candidate).is_some()
-                    {
-                        return Some(candidate);
-                    }
-                }
+        for file in files_to_search(&from_fn, name) {
+            let candidate = format!("{file}__{name}");
+            if hidden(&candidate) {
+                continue;
             }
-            None
-        });
-        if let Some(res) = resolved {
-            return res;
+            // A non-`pub` item of a brought module is not reachable by
+            // its unqualified name from another module. The defining
+            // module's own references were rewritten to the mangled name
+            // during the merge, so they do not come through here and are
+            // unaffected. See known-issues #13.
+            if CURRENT_PRIVATE_ITEMS.with(|p| p.borrow().contains(&candidate)) {
+                continue;
+            }
+            if self.fn_sigs.contains_key(&candidate)
+                || self.mono_sigs.borrow().contains_key(&candidate)
+                || self.generic_fns.contains_key(&candidate)
+                || self.const_defs.contains_key(&candidate)
+                || self.module.struct_def(&candidate).is_some()
+                || self.module.enum_def(&candidate).is_some()
+                || self.module.type_alias(&candidate).is_some()
+            {
+                return candidate;
+            }
         }
         if !hidden(name)
             && (self.fn_sigs.contains_key(name)

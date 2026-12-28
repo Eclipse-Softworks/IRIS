@@ -1979,6 +1979,13 @@ impl Brought {
             names.kept = Some(kept.clone());
             rewrite_uses(file, &names);
             name_uses.append(kept.used.take());
+            // Lowering finds out what a built-in's name means, from these.
+            let in_sight = file.module_brings.entry(name.clone()).or_default();
+            for passed_on in every_file.before_the_languages(name) {
+                if !in_sight.iter().any(|file| file == passed_on) {
+                    in_sight.push(passed_on.to_owned());
+                }
+            }
         }
         let brings = crate::lower::bring_prefixes(&main.brings);
         let others = which_file::Others::default().with(doubled(main, &brings));
