@@ -2697,21 +2697,24 @@ impl<'m> Interpreter<'m> {
                                         break;
                                     }
                                     let inherited = threads::Inherited::here();
-                                    par_scope.spawn(move || {
-                                        inherited.enter();
-                                        for i in lo..hi {
-                                            let mut call_args = vec![IrValue::I64(i)];
-                                            call_args.extend(cap_ref.iter().cloned());
-                                            let mut sub = Interpreter::new(module, opts, depth + 1);
-                                            if let Err(err) = sub.run(callee_ref, &call_args) {
-                                                let mut guard = err_ref.lock().unwrap();
-                                                if guard.is_none() {
-                                                    *guard = Some(err);
+                                    threads::with_stack()
+                                        .spawn_scoped(par_scope, move || {
+                                            inherited.enter();
+                                            for i in lo..hi {
+                                                let mut call_args = vec![IrValue::I64(i)];
+                                                call_args.extend(cap_ref.iter().cloned());
+                                                let mut sub =
+                                                    Interpreter::new(module, opts, depth + 1);
+                                                if let Err(err) = sub.run(callee_ref, &call_args) {
+                                                    let mut guard = err_ref.lock().unwrap();
+                                                    if guard.is_none() {
+                                                        *guard = Some(err);
+                                                    }
+                                                    return;
                                                 }
-                                                return;
                                             }
-                                        }
-                                    });
+                                        })
+                                        .expect("a thread for the program");
                                 }
                             });
                             if let Some(err) = first_err.into_inner().unwrap() {
@@ -5418,28 +5421,30 @@ impl<'m> Interpreter<'m> {
             let callee_fn = fn_name.clone();
             let callee_captures = captured.clone();
             let inherited = threads::Inherited::here();
-            let handle = std::thread::spawn(move || {
-                inherited.enter();
-                let module: Option<&IrModule> = if module_raw == 0 {
-                    None
-                } else {
-                    Some(unsafe { &*(module_raw as *const IrModule) })
-                };
-                let mut sub = Interpreter::new(module, opts, depth + 1);
-                if let Some(func) = sub.module.and_then(|m| m.function_by_name(&callee_fn)) {
-                    let func = func.clone();
-                    // Captures are prepended before explicit args (same as CallClosure)
-                    let mut call_args: Vec<IrValue> = callee_captures;
-                    call_args.push(elem);
-                    let ret_vals = sub.run(&func, &call_args)?;
-                    // run returns Vec<IrValue> — return first (or Unit if empty)
-                    Ok(ret_vals.into_iter().next().unwrap_or(IrValue::Unit))
-                } else {
-                    Err(InterpError::Unsupported {
-                        detail: format!("par_map: unknown function: {}", callee_fn),
-                    })
-                }
-            });
+            let handle = threads::with_stack()
+                .spawn(move || {
+                    inherited.enter();
+                    let module: Option<&IrModule> = if module_raw == 0 {
+                        None
+                    } else {
+                        Some(unsafe { &*(module_raw as *const IrModule) })
+                    };
+                    let mut sub = Interpreter::new(module, opts, depth + 1);
+                    if let Some(func) = sub.module.and_then(|m| m.function_by_name(&callee_fn)) {
+                        let func = func.clone();
+                        // Captures are prepended before explicit args (same as CallClosure)
+                        let mut call_args: Vec<IrValue> = callee_captures;
+                        call_args.push(elem);
+                        let ret_vals = sub.run(&func, &call_args)?;
+                        // run returns Vec<IrValue> — return first (or Unit if empty)
+                        Ok(ret_vals.into_iter().next().unwrap_or(IrValue::Unit))
+                    } else {
+                        Err(InterpError::Unsupported {
+                            detail: format!("par_map: unknown function: {}", callee_fn),
+                        })
+                    }
+                })
+                .expect("a thread for the program");
             handles.push(handle);
         }
         let mut results = Vec::with_capacity(n);

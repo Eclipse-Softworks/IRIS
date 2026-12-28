@@ -228,7 +228,7 @@ def main():
               "system": f"Windows {platform.version()}",
               "cpu": subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Processor).Name"],
                                     capture_output=True, text=True).stdout.strip(),
-              "iris": subprocess.run([str(options.iris), "--version"], capture_output=True, text=True).stdout.strip(),
+              "iris": subprocess.run([str(options.iris), "--version"], capture_output=True, text=True).stdout.split(" (")[0].strip(),
               "gcc": "gcc " + subprocess.run([options.gcc, "-dumpfullversion"], capture_output=True, text=True).stdout.strip(),
               "tasks": {}}
     programs, report["left_out"] = build(options, folder, dict.fromkeys(["fasta", *options.tasks]))

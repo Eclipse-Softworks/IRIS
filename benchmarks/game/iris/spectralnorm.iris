@@ -44,7 +44,7 @@ def times(v: &list<f64>, first: i64, last: i64, turned: bool) -> list<f64> {
 /// The matrix times `v`, in parts by several threads.
 def product(v: &list<f64>, turned: bool) -> list<f64> {
     val n = len(v)
-    val parts = min(thread_count(), n)
+    val parts = min(2 * thread_count(), n)
     val done: chan<(i64, list<f64>)> = channel()
     par for p in 0..parts { send(done, (p, times(v, n * p / parts, n * (p + 1) / parts, turned))) }
     val rows: list<list<f64>> = list()
