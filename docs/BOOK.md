@@ -324,7 +324,7 @@ cargo build --release -p iris_ui_host
 
 IRIS parsing, `iris check`, `iris fmt`, `iris repl`, `iris lsp`, `iris pkg`, and interpreter execution are completely self-contained. Native builds (`iris build`, `iris run`, `iris bundle`, `--emit jit`) additionally require:
 
-- A dynamically loadable **LLVM-C** shared library (release bundles ship LLVM **23.1.1**).
+- A dynamically loadable **LLVM-C** shared library (release bundles ship LLVM **23.1.1**). IRIS warns about an older one, because programs built with it can crash. `iris setup` installs the right version, and `IRIS_ALLOW_OLD_LLVM=1` turns the warning off.
 - A linker (`lld` / `ld.lld`, or system `clang` fallback).
 - Target C system libraries (MinGW **UCRT64** sysroot on Windows, `glibc` + `libm`/`pthreads` on Linux, Xcode Command Line Tools / Apple SDK on macOS).
 
@@ -590,6 +590,28 @@ def main() -> i64 {
 }
 ```
 
+When a number does not fit any of these types, `std.bigint` calculates with whole numbers of any size:
+
+```iris
+bring std.bigint
+
+def main() -> i64 {
+    var product = big(1)
+    for i in 1..31 {
+        product = product * big(i)
+    }
+    assert(big_text(&product) == "265252859812191058636308480000000")
+
+    val (quotient, rest) = big_divmod(&product, &big(1000007))
+    assert(quotient * big(1000007) + rest == product)
+    assert(big_text(&big_pow(&big(2), 100)) == "1267650600228229401496703205376")
+    println("big numbers: ok")
+    return 0
+}
+```
+
+`big` takes an `i64`, and `big_parse` reads decimal digits and gives `none()` for anything else. The [reference](stdlib-reference.md#bigint) lists the other functions, such as `big_gcd` and `big_sqrt`. A product takes time in proportion to the digits of the one number times those of the other. That is fine for some thousands of digits, but not for millions.
+
 ---
 
 ### 2.5 Type Aliases
@@ -747,6 +769,25 @@ def main() -> i64 {
     assert(apply_twice(10, advance) == 20)
     assert(apply_twice(3, square) == 81)
     println("closures: ok")
+    return 0
+}
+```
+
+A closure keeps a copy of each variable it uses, made at the moment the closure is. Changing the variable later does not change the closure, and a write inside the closure changes only its copy; the compiler points that out (`W0005`). The same holds for `spawn` blocks and `par for`. Lists, maps, atomics and mutexes are shared, not copied, so use one of them for a value that has to come out:
+
+```iris
+def main() -> i64 {
+    var step = 5
+    val advance = |x: i64| x + step
+    step = 100
+    assert(advance(1) == 6)
+
+    val count = atomic(0)
+    val note = |n: i64| { atomic_add(count, n) }
+    note(2)
+    note(3)
+    assert(atomic_load(count) == 5)
+    println("copies: ok")
     return 0
 }
 ```
@@ -1163,6 +1204,54 @@ def main() -> i64 {
 
 Notice `map_get(m, key)` returns `option<V>` (`some(value)` or `none()`), preventing missing-key crashes. Notice also that constructing an empty `list()` or `map()` without initializers requires a binding type annotation such as `: list<i64>` or `: map<str, i64>` (`E0207` otherwise).
 
+`map_entries` gives the keys with their values, and `??` supplies the value for a key that is not there yet. Keys come in a fixed order that does not depend on when they were added: numbers by size, everything else by its text.
+
+```iris
+def main() -> i64 {
+    val words = ["pear", "fig", "pear", "apple", "fig", "pear"]
+    val counts: map<str, i64> = map()
+    for word in words {
+        map_set(counts, word, (map_get(counts, word) ?? 0) + 1)
+    }
+    for (word, count) in map_entries(counts) {
+        println(f"{word}: {count}")
+    }
+    assert(sorted_keys(counts) == ["apple", "fig", "pear"])
+
+    val sizes: map<i64, str> = map()
+    map_set(sizes, 10, "large")
+    map_set(sizes, 2, "small")
+    assert(map_keys(sizes) == [2, 10])
+    println("counting: ok")
+    return 0
+}
+```
+
+Lists of records can be sorted when the record says what `<` means. Equal elements keep their order:
+
+```iris
+record Task { priority: i64, title: str }
+
+impl Ord for Task {
+    def lt(self: &Task, other: &Task) -> bool {
+        return self.priority < other.priority
+    }
+}
+
+def main() -> i64 {
+    val tasks: list<Task> = [
+        Task { priority: 2, title: "docs" },
+        Task { priority: 1, title: "fix" },
+        Task { priority: 2, title: "tests" },
+    ]
+    list_sort(tasks)
+    assert(tasks[0].title == "fix")
+    assert(tasks[1].title == "docs" && tasks[2].title == "tests")
+    println("sorted: ok")
+    return 0
+}
+```
+
 ---
 
 ### 5.5 Sets, Deques, Heaps, Queues, BitSets, and Buffers
@@ -1204,6 +1293,30 @@ def main() -> i64 {
 }
 ```
 
+For files and streams that are not text, use a `list<u8>`. It takes one byte for each element, and `std.buffer` reads and writes such lists as they are: `input_bytes` takes everything from standard input, and `output_bytes` adds nothing and changes nothing. `text_of_bytes` gives `none()` for bytes that are not UTF-8.
+
+```iris
+bring std.buffer
+
+def main() -> i64 {
+    val bytes = bytes_of_text("IRIS é\n")
+    assert(len(bytes) == 8)
+    var lines = 0
+    for i in 0..len(bytes) {
+        if bytes[i] == 10 {
+            lines = lines + 1
+        }
+    }
+    assert(lines == 1)
+    assert(output_bytes(&bytes))
+    assert((text_of_bytes(&bytes) ?? "") == "IRIS é\n")
+
+    val broken: list<u8> = [73, 255]
+    assert(is_none(text_of_bytes(&broken)))
+    return 0
+}
+```
+
 ---
 
 ### 5.6 Strings, Formatting, Regular Expressions, and DateTime
@@ -1241,7 +1354,21 @@ def main() -> i64 {
 }
 ```
 
-For Unicode code-point iteration and UTF-8 scalar handling beyond ASCII byte helpers, import `std.unicode`.
+`to_upper`, `to_lower` and `trim` follow Unicode 17, and `\u{..}` writes a character by its number:
+
+```iris
+def main() -> i64 {
+    assert(to_upper("straße café") == "STRASSE CAFÉ")
+    assert("caf\u{e9}" == "café")
+    assert(trim("\u{2003}wide\u{a0}") == "wide")
+    println("unicode text: ok")
+    return 0
+}
+```
+
+`len` counts bytes, and so do padding and truncating. To go through the characters of a text, import `std.unicode`.
+
+No pattern can make a regular expression search hang: the time grows with the length of the text. In native code, `regex_find_all` and `regex_replace_all` search texts of about 1 MB and more with several threads. The matches are the same.
 
 #### Common Mistakes
 
@@ -1754,6 +1881,8 @@ Long-running services and interactive 60 FPS desktop GUIs need predictable, leak
    Strings, lists, maps, options, results, channels, mutexes, atomics, closures, tensors, and native records (`IRIS_RC_NATIVE_OBJECT`) are reference-counted. `GcAnnotatePass` inserts `retain`/`release` calls at **last use**, freeing short-lived values promptly, while a Bacon–Rajan cycle collector reclaims reference cycles.
    *(Note: because `dyn Trait` wrappers hold raw pointers to wrapped records, records are reclaimed via the RC table's native-object destructor and cycle collector rather than raw last-use pointer free.)*
 
+   A tree or another choice that the program only builds, takes apart with `when` and drops needs no counts in native code. Its nodes lie close together, and the whole tree is freed at once ([what that needs](#183-benchmarking-profiling-and-optimization)).
+
 2. **Tier 2 — Explicit Arena Frame Pools (`ui_frame_pool`)**:
    Interactive UI frames construct fresh node trees, styles, hit-test rectangles, and draw command lists every frame. Wrapping each frame inside `ui_frame_pool_begin()` ... `ui_frame_pool_destroy(pool)` allocates transient data on a fast per-frame arena and reclaims every byte in bulk at frame end.
    **`FramePoolScopePass`** additionally verifies that any open `ui_frame_pool_begin()` has `iris_ui_pool_destroy` inserted before `Return` or `Panic` terminators so pools cannot leak on early exits.
@@ -2079,6 +2208,40 @@ def main() -> i64 {
 }
 ```
 
+The threads take the passes in shares, and each takes its next share when it is ready for it. The thread that starts the loop works too. So the order of the passes is not fixed, and a slow pass holds up only the thread that runs it.
+
+One `atomic` that every pass changes makes the threads wait for each other. When the passes are short, divide the work into parts, let each part calculate on its own, and join the results at the end:
+
+```iris
+bring std.collections
+
+def steps(start: i64) -> i64 {
+    var n = start
+    var count = 0
+    while n != 1 {
+        n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 }
+        count = count + 1
+    }
+    return count
+}
+
+def main() -> i64 {
+    val limit = 30000
+    val parts = 4 * thread_count()
+    val best: list<i64> = list_repeat(0, parts)
+    par for part in 0..parts {
+        var longest = 0
+        for n in part * limit / parts + 1..(part + 1) * limit / parts + 1 {
+            longest = max(longest, steps(n))
+        }
+        best[part] = longest
+    }
+    assert(unwrap(list_max(best)) == 307)
+    println("shares: ok")
+    return 0
+}
+```
+
 Notice how `par for` accepts flag-selected acceleration without changing source logic:
 
 - **Default native (`iris build` / `iris run`)**: executes iterations concurrently across worker threads with closure captures marshaled safely.
@@ -2265,7 +2428,27 @@ def main() -> i64 {
 }
 ```
 
-Always keep values out of raw SQL strings using `sql_exec_params` and `sql_query_params`. Parameter binding avoids SQL injection cleanly and prevents quote-escaping bugs. Give one value for each `?`, and one statement for each call; anything else fails with -1, or with no rows for a query. A query without a match gives no rows either: `sql_error()` is empty then, and otherwise says what went wrong.
+Always keep values out of raw SQL strings using `sql_exec_params` and `sql_query_params`. Parameter binding avoids SQL injection cleanly and prevents quote-escaping bugs. Give one value for each `?`, and one statement for each call; anything else fails with -1, or with no rows for a query. A query without a match gives no rows either: `sql_error()` is empty then, and otherwise says what went wrong. (`db_error()` is the same without `bring std.sql`.)
+
+Several threads may use one database, and each sees the errors of its own calls:
+
+```iris
+bring std.sql
+
+def main() -> i64 {
+    val db = sql_open(":memory:")
+    assert(db != 0)
+    assert(sql_exec(db, "CREATE TABLE marks (n INTEGER)") >= 0)
+    par for i in 0..100 {
+        assert(sql_exec_params(db, "INSERT INTO marks VALUES (?)", list(to_str(i))) >= 0)
+    }
+    val rows = sql_query(db, "SELECT COUNT(*), SUM(n) FROM marks")
+    assert(rows[0][0] == "100" && rows[0][1] == "4950")
+    sql_close(db)
+    println("one database, several threads: ok")
+    return 0
+}
+```
 
 ---
 
@@ -2437,6 +2620,10 @@ def main() -> i64 {
     return 0
 }
 ```
+
+   A call takes up to 24 arguments. `py_call_json` calls a function of a Python module with arguments
+   as JSON and gives its answer as JSON: `py_call_json("math", "hypot", "[3, 4]")` gives `5.0`. An
+   object instead of a list passes the arguments by name.
 
 3. **Automated Header Binding (`iris bindgen`)**: generate `.iris` FFI wrappers directly from C/C++ headers (including C++ classes/overloads via `--cpp --shim-out shim.cpp`):
    ```text
@@ -2823,7 +3010,11 @@ def main() -> i64 {
 
 ### 15.2 ROS 2 Robotics Integration
 
-`std.ros2` provides direct robotics primitives—geometry transforms (`Vector3`, `Quaternion`, `Pose`, `Transform`, `transform_point`, `transform_inverse`), QoS profiles (`qos_sensor_data`, `qos_control`), and live middleware bindings to **`rclcpp`**, **`rclcpp_action`**, **`rclcpp_lifecycle`**, and **`tf2_ros`** via a thin C-ABI bridge (`iris_ros2.dll` / `libiris_ros2.so`). `context_serve` takes in what arrives while the program calculates, several threads can take events, and QoS profiles can carry a deadline, a lifespan and liveliness ([details](ros2-build.md)).
+`std.ros2` provides direct robotics primitives—geometry transforms (`Vector3`, `Quaternion`, `Pose`, `Transform`, `transform_point`, `transform_inverse`), QoS profiles (`qos_sensor_data`, `qos_control`), and live middleware bindings to **`rclcpp`**, **`rclcpp_action`**, **`rclcpp_lifecycle`**, and **`tf2_ros`** via a thin C-ABI bridge (`iris_ros2.dll` / `libiris_ros2.so`). Three things help a robot that calculates for long ([details](ros2-build.md)):
+
+- `context_serve(ctx)` gives the context a thread of its own. It takes in what arrives while the program calculates.
+- Several threads can take events. `group_create(ctx)` and `group_add(group, source)` keep the events of some sources, such as the parts of one arm, to one thread at a time.
+- QoS profiles can carry a deadline, a lifespan and liveliness. An `EVENT_QOS` tells when a deadline was missed, or when the profiles of the two sides do not match.
 
 Offline geometry and QoS helpers work anywhere with zero ROS installation:
 
@@ -2891,7 +3082,7 @@ A system that updates its own logic in production cannot rely on guesswork or un
 
 A program keeps its state across an upgrade. Every top-level `var` that the new version declares with the same type is carried over before the switch, and a rollback can take the current values back. This works for numbers, text, lists, maps, options, results, tuples, fixed arrays, records and choices in any combination, and for what an `atomic` or a `mutex` holds. Functions, `dyn` values, channels, tasks, tensors and records with a `drop` start afresh, and the receipt names them. A variable that changes its type is refused at Gate 2: give the new one a new name. In a scenario you can set the state as JSON. An upgrade has to do better than the running version in at least one scenario step. `--min-improved-steps 0` also accepts one that does as well, such as a rewrite. [Governed evolution](governed-evolution.md) has the details.
 
-Related subcommands extend governed evolution across continuous loops (`iris evolve-live`), live state-carrying HTTP services (`iris evolve-serve`), genetic AST policy search (`iris evolve-search`), SLA-monitoring autonomic daemons (`iris service-daemon`), and explicit opt-in unrestricted host replacement (`iris evolve-unrestricted`, documented separately for self-modifying host engines).
+Related subcommands extend governed evolution across continuous loops (`iris evolve-live`), live state-carrying HTTP services (`iris evolve-serve`, with `--live-sandbox` each version runs in a restricted process of its own), genetic AST policy search (`iris evolve-search`), SLA-monitoring autonomic daemons (`iris service-daemon`), and explicit opt-in unrestricted host replacement (`iris evolve-unrestricted`, documented separately for self-modifying host engines).
 
 #### Common Mistakes
 
@@ -3397,8 +3588,10 @@ def main() -> i64 {
 - Whole-number arithmetic checks for overflow. `wrapping_add` and its relatives do not.
 - A list of `i64`, `f64` or `u8` holds the plain numbers, and a `u8` takes one byte. A list of anything else holds a small object for each element.
 - A `map<i64, i64>` is a flat table, which finds a key at once. Listing its keys or entries turns it into an ordinary map, so do that when the counting is done.
-- A `par for` starts in about 0.05 ms, so a loop with less work than that is quicker without.
-- A record is an object of its own with a count of who refers to it, and so is a choice with a payload. A choice that the program only builds, takes apart with `when`, returns and drops needs neither: a `Node(Tree, Tree)` then takes 8 bytes, and a whole tree is freed at once. It is an ordinary object as soon as the program puts one in a list, a record or a closure, sends or prints it, or lets two others hold it, and also if it holds text or lists itself.
+- A `par for` starts in about 0.05 ms, so a loop with less work than that is quicker without. Do not change an `atomic` in every short pass, because the threads then wait for each other. Adding up 20 million small numbers took 2 s that way, 17 ms in one thread, and 3 ms when each part had a sum of its own ([example](#104-data-parallelism-with-parallel-for-loops-simd-and-gpu)).
+- A record is an object of its own with a count of who refers to it, and so is a choice with a payload. A choice that the program only builds, takes apart with `when`, returns and drops needs neither: a `Node(Tree, Tree)` then takes 8 bytes, and a whole tree is freed at once. It is an ordinary object as soon as the program puts one in a list, a record or a closure, sends or prints it, or lets two others hold it, and also if it holds text or lists itself. `IRIS_NO_COMPACT_CHOICES=1` makes every choice an ordinary object when the program is compiled. Use it to find out whether an error comes from this.
+- Search a long text with one `regex_find_all` or `regex_replace_all`, not piece by piece: they divide it among several threads by themselves.
+- `input_bytes` of `std.buffer` is the quickest way to read a large input, and `output_bytes` to write one. `read_line` makes a text of every line.
 
 To let the processor work on several numbers at a time, write a short inner loop over small fixed arrays. The compiler turns this one into vector instructions, with the eight values side by side:
 
@@ -3684,12 +3877,12 @@ The `;` may be left out at the end of a line, before a `}`, and after a loop, `i
 
 ### Global Built-in Functions (No Import Required)
 
-- **Core I/O & Assertions**: `print`, `println`, `read_line`, `read_i64`, `read_f64`, `assert`, `panic`, `type_of`, `args`
+- **Core I/O & Assertions**: `print`, `println`, `eprintln` (to standard error), `read_line`, `read_i64`, `read_f64`, `assert`, `panic`, `type_of`, `args`
 - **Conversions**: `to_str`, `to_f64`, `format`, `parse_i64`, `parse_f64`
 - **Math & Checked/Wrapping Ops**: `sin`, `cos`, `tan`, `exp`, `log`, `log2`, `sqrt`, `abs`, `floor`, `ceil`, `round`, `sign`, `pow`, `min`, `max`, `clamp`, `math_pi`, `math_e`, `math_inf`, `is_nan`, `is_inf`, `wrapping_add`, `wrapping_sub`, `wrapping_mul`
 - **Bitwise**: `band`, `bor`, `bxor`, `shl`, `shr`, `bitnot`
 - **Strings & Regex**: `len`, `concat`, `contains`, `starts_with`, `ends_with`, `to_upper`, `to_lower`, `trim`, `repeat`, `split`, `join`, `find`, `slice`, `str_index`, `str_replace`, `str_reverse`, `char_at`, `str_pad_left`, `str_pad_right`, `str_chars`, `str_bytes`, `str_count`, `regex_match`, `regex_find_all`, `regex_replace_all`
-- **Collections**: `list`, `list_get`, `list_set`, `list_len`, `list_push`, `list_pop`, `list_map`, `list_filter`, `list_reduce`, `list_any`, `list_all`, `list_zip`, `list_enumerate`, `list_flatten`, `list_unique`, `list_reverse`, `list_sorted`, `list_sum`, `list_min`, `list_max`, `map`, `map_get`, `map_set`, `map_contains`, `map_remove`, `map_keys`, `map_values`, `map_len`, `cell`, `cell_get`, `cell_set`
+- **Collections**: `list`, `list_get`, `list_set`, `list_len`, `list_push`, `list_pop`, `list_map`, `list_filter`, `list_reduce`, `list_any`, `list_all`, `list_zip`, `list_enumerate`, `list_flatten`, `list_unique`, `list_reverse`, `list_sort`, `list_sorted`, `list_sum`, `list_min`, `list_max`, `map`, `map_get`, `map_set`, `map_contains`, `map_remove`, `map_keys`, `sorted_keys`, `map_values`, `map_entries`, `map_len`, `cell`, `cell_get`, `cell_set`
 - **Option / Result / Autodiff / Time**: `some`, `none`, `is_some`, `unwrap`, `ok`, `err`, `is_ok`, `is_err`, `tape`, `backward`, `grad`, `sparsify`, `densify`, `time_now_ms`, `clock_us`, `sleep_ms`
 - **Concurrency & Atomics**: `channel`, `send`, `recv`, `spawn`, `chan_try_recv`, `chan_len`, `select`, `timeout`, `thread_count`, `atomic`, `atomic_load`, `atomic_store`, `atomic_add`, `mutex_new`, `mutex_lock`, `mutex_unlock`
 - **Foreign Functions**: `ffi_open`, `ffi_has`, `ffi_call_i64`, `ffi_call_f64`, `ffi_call_str`, `ffi_call_cell`, `ffi_close`; `std.ffi` wraps them with checks

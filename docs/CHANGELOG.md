@@ -32,11 +32,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **A `par for` waits less for a slow thread.** Its threads take the next share of the work when they are ready for it, and the thread that starts the loop works, too. Before, one thread that got no processor for a few milliseconds held up all the others.
 - **Programs with threads end cleanly on Windows** with the newest MSYS2. Its thread library ended a finished program with 0xC0000409 when one of the threads was still waking up.
 - **A shared library can be unloaded** while threads that have used it are still there. On Linux the program crashed when such a thread ended.
+- **Compiling for two kinds of processor at once no longer crashes.** When several threads of one process compiled at the same time and one of them was the first to need a processor, such as the Arduino's, the compiler could end with 0xC0000005. All of them are set up before the first use now.
 - **Interpreted threads have as much stack as the main program.** Deep recursion in a `par for` or `spawn` could end the interpreter.
 - **Filling a list from other lists is faster** in native code: `for i in 0..n { push(out, table[source[i] to i64]) }` looks at the lists once, not in every pass. Indexes that go up or down evenly, such as `source[last - i]`, are checked once for the whole loop.
 - **Counting in a list is faster** in native code: `if text[i] == 10 { n = n + 1 }` looks at many elements at a time, also in lists with more than 100 million.
 - **Small fixed arrays of `f64` use vector instructions** in native code: a short loop over neighbours becomes one operation on four numbers. The results are the same to the last bit.
-- **`input_bytes` reads a large file faster** in native code. On Windows the file is mapped into memory, elsewhere several threads read it: 1 GB is there in 0.1 s.
+- **`input_bytes` reads a large file faster** in native code. On Windows the file is mapped into memory, elsewhere several threads read it. A program that reads 1 GB and counts its lines takes 0.55 s.
 - **An `atomic<i64>` has no lock** in native code, as the book says: adding to one took a lock and two memory allocations.
 - **Trees and other choices take far less time and memory** in native code. When a program only builds, reads and drops a choice, its nodes have no header and no count: `Node(Tree, Tree)` takes 8 bytes, and a whole tree is freed at once. The tree program of the Benchmarks Game takes 0.4 s, where it took more than 10. A choice that is shared, printed, put in a list or record, or given to another thread is an ordinary object as before, and `IRIS_NO_COMPACT_CHOICES=1` makes all of them ordinary. Building and freeing one of those takes 46 ns where it took about 90.
 - **Freeing a long chain needs no deep stack.** A native program ended with E0408 when it dropped records, options or choices that hold each other more than about 10,000 deep.
@@ -50,6 +51,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **Files on Windows are replaced even when someone has them open for a moment.** `std.kv` and other complete writes failed when a search index, an editor or a virus check was reading the old file. IRIS tries again for about two seconds now; the old file was never damaged.
 - **Linux packages are built on Ubuntu 22.04** and need glibc 2.35 or newer. Built on GitHub's newest Ubuntu they would not have started on 24.04.
 - **`iris evolve-serve --live-sandbox` keeps its workers on Linux.** After an upgrade the new worker was ended with the request that had started it.
+- **Models in ONNX run in the interpreter on Linux and macOS** too, not only on Windows. It stopped with E0405.
 - **`ffi_open("../lib/..")` works in the interpreter too,** as in native code, unless a security policy is in force.
 - **Several threads can use one database on every system.** On macOS a native program could crash, because the SQLite there leaves the locking to its callers. On all systems `db_error()` could give a thread the error of another one. Two threads that opened their first database at the same moment could also crash.
 - **`process_usage()` gives a peak that is never below the memory in use,** also on Linux.
