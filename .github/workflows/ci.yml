@@ -403,9 +403,14 @@ jobs:
   # AddressSanitizer (runtime and generated code) and compared with the
   # interpreter. A heap error fails the run with ASan's report.
   sanitize:
-    name: AddressSanitizer (Linux)
+    name: AddressSanitizer (Linux, ${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Some machines are half as fast as others: the corpus takes 18 to 35 minutes.
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [generated programs, corpus]
     env:
       IRIS_SANITIZE: address
       IRIS_CLANG: /usr/bin/clang
@@ -429,10 +434,13 @@ jobs:
       - name: Build the helper libraries
         run: cargo build --locked -p iris_net_tls -p iris_evolve_host -p iris_ui_host
       - name: Differential tester under ASan
+        if: matrix.part == 'generated programs'
         run: cargo test --locked --test differential -- --nocapture
       - name: Corpus under ASan (both backends agree)
+        if: matrix.part == 'corpus'
         run: cargo test --locked --test iris_corpus the_two_backends_agree -- --nocapture
       - name: Closure, array and heap regressions under ASan
+        if: matrix.part == 'generated programs'
         run: cargo test --locked --test native_heap_arrays --test spawn_capture_regression
 
   fuzz:
