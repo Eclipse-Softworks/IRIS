@@ -1,40 +1,16 @@
-## Description
+## What changes, and why
 
-Brief description of the changes in this PR.
+<!-- One or two sentences. Link the issue: "Fixes #123". -->
 
-## Related Issue
+## How it was tested
 
-Closes #(issue number)
+<!-- The commands you ran, and a new test if behavior changes. -->
 
-## RC6 feature freeze
+## Before the review
 
-See [final stabilization](../docs/STABILITY.md#final-stabilization). Defer new language features.
-
-- [ ] This change preserves the RC6 language surface or documents a required correctness correction and migration.
-- [ ] I ran the applicable regression checks and recorded their results below.
-
-## Type of Change
-
-- [ ] Bug fix (non-breaking change that fixes an issue)
-- [ ] Required compatibility correction with migration notes
-- [ ] Documentation update
-- [ ] Refactoring (no functional changes)
-- [ ] Test improvement
-
-## Changes Made
-
-- Change 1
-- Change 2
-
-## Testing
-
-- [ ] All existing tests pass (`cargo test`)
-- [ ] New tests added for the changes
-- [ ] Tested manually with example programs
-
-## Checklist
-
-- [ ] My code follows the project's coding standards
-- [ ] I have updated documentation as needed
-- [ ] I have added tests that prove my fix/feature works
-- [ ] All new and existing tests pass
+- [ ] The change does one thing.
+- [ ] `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` have nothing to say.
+- [ ] The tests of the changed part pass, on both backends if programs behave differently.
+- [ ] The documents and `docs/CHANGELOG.md` say what users will notice.
+- [ ] It adds nothing to the language or the library, which are
+      [frozen](https://github.com/Eclipse-Softworks/IRIS/blob/master/docs/STABILITY.md#final-stabilization) until 1.1.0 is stable.

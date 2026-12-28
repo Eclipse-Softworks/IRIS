@@ -1,0 +1,68 @@
+name: Something does not work
+description: A crash, a wrong result, a wrong error, or a program that should compile
+labels: [bug, "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for telling us. [Known issues](https://github.com/Eclipse-Softworks/IRIS/blob/master/docs/known-issues.md) lists what is known already.
+        `iris bug-report program.iris` collects most of the answers below.
+  - type: textarea
+    id: program
+    attributes:
+      label: The program
+      description: As short as possible. Leave out passwords and private data.
+      render: text
+      placeholder: |
+        def main() -> i64 {
+            return 0
+        }
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: The command you ran and its whole output.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Where does it happen?
+      description: "`IRIS_FORCE_INTERP=1 iris program.iris --emit eval` runs the interpreter."
+      options:
+        - I did not compare
+        - Only in native programs
+        - Only in the interpreter
+        - In both
+        - The compiler, the editor or an installer
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The first line of `iris --version`
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options: [Windows x64, Windows ARM64, Linux x64, Linux ARM64, macOS Apple silicon, macOS Intel]
+    validations:
+      required: true
+  - type: checkboxes
+    id: regression
+    attributes:
+      label: Earlier versions
+      options:
+        - label: It worked in an earlier version of IRIS.

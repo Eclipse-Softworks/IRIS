@@ -1,0 +1,26 @@
+name: Improvement
+description: Faster, clearer errors, better tools or installation - without a change of the language
+labels: [enhancement, "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The language and the library are [frozen](https://github.com/Eclipse-Softworks/IRIS/blob/master/docs/STABILITY.md#final-stabilization) until 1.1.0 is stable. Please put ideas for them into [Discussions](https://github.com/Eclipse-Softworks/IRIS/discussions/categories/ideas).
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is the problem today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would be better?
+    validations:
+      required: true
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Taking part
+      options:
+        - label: I would like to work on this myself.
