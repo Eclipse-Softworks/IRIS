@@ -416,6 +416,7 @@ effects bitset_count alloc
 effects bitset_get alloc
 effects bitset_new alloc
 effects bitset_set alloc
+effects bytes_text alloc
 effects cancel alloc, thread
 effects cancellation_requested thread
 effects chacha20_poly1305_open alloc
@@ -544,12 +545,14 @@ effects http_post alloc, net
 effects http_post_json alloc, net
 effects http_request alloc, net
 effects input_bytes alloc, io
+effects iris_bytes_text alloc
 effects iris_eval alloc, reflect
 effects iris_eval_i64 alloc, reflect
 effects iris_ffi_call alloc, ffi
 effects iris_input_bytes alloc, io
 effects iris_output_bytes io
 effects iris_panic throw
+effects iris_text_bytes alloc
 effects iris_validate alloc, reflect
 effects join alloc
 effects json_stringify alloc
@@ -780,6 +783,7 @@ effects term_reset io
 effects term_rows io
 effects term_set_color io
 effects term_show_cursor io
+effects text_bytes alloc
 effects thread_count env
 effects time_now_ms time
 effects timeout time
