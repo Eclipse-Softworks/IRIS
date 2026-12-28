@@ -100,15 +100,20 @@ exit 4
 --- main.iris
 def main() -> i64 {
     val c: chan<i64> = channel()
-    spawn { panic("worker failed") }
+    val printed: chan<i64> = channel()
+    spawn {
+        val _ = recv(printed)
+        panic("worker failed")
+    }
     println("waiting")
+    send(printed, 1)
     println(recv(c))
     return 0
 }
 --- stops
 waiting
 exit 101
-E0406 at 3:13: program panicked: worker failed
+E0406 at 6:9: program panicked: worker failed
 
 === a failed assert in a thread
 --- main.iris
@@ -182,13 +187,16 @@ E0102 at 5:9: this handler already answers `ask`
 --- main.iris
 def main() -> i64 {
     val said = atomic(0)
+    val printed = atomic(0)
     for i in 0..40 {
         spawn {
+            while atomic_load(printed) == 0 { sleep_ms(1) }
             sleep_ms(2)
             if atomic_add(said, 1) == 39 { println("all 40") }
         }
     }
     println("main")
+    atomic_store(printed, 1)
     0
 }
 --- prints

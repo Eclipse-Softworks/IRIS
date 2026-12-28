@@ -27,6 +27,18 @@ struct IrisTensor {
     numel: i64,
 }
 
+/// The numbers in a tensor. An empty one may have no memory at all.
+///
+/// # Safety
+/// `tensor` points to a tensor whose `data` has `numel` numbers or is null.
+unsafe fn numbers_of(tensor: *const IrisTensor) -> Vec<f32> {
+    let (data, count) = ((*tensor).data, (*tensor).numel);
+    if data.is_null() || count <= 0 {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts(data, count as usize).to_vec()
+}
+
 extern "C" {
     fn free(ptr: *mut c_void);
 
@@ -124,9 +136,7 @@ impl InferenceBackend for OnnxBackend {
                 return Err("ONNX session returned null output tensor".to_owned());
             }
 
-            let numel = (*out_tensor).numel as usize;
-            let out_slice = std::slice::from_raw_parts((*out_tensor).data, numel);
-            let result = out_slice.to_vec();
+            let result = numbers_of(out_tensor);
 
             iris_tensor_free(out_tensor);
             free(outputs as *mut c_void);
@@ -203,9 +213,7 @@ impl InferenceBackend for TorchBackend {
                 return Err("PyTorch returned null output tensor".to_owned());
             }
 
-            let numel = (*out_tensor).numel as usize;
-            let out_slice = std::slice::from_raw_parts((*out_tensor).data, numel);
-            let result = out_slice.to_vec();
+            let result = numbers_of(out_tensor);
 
             iris_tensor_free(out_tensor);
             free(outputs as *mut c_void);
@@ -303,9 +311,7 @@ impl InferenceBackend for TfBackend {
                 return Err("TensorFlow returned null output tensor".to_owned());
             }
 
-            let numel = (*out_tensor).numel as usize;
-            let out_slice = std::slice::from_raw_parts((*out_tensor).data, numel);
-            let result = out_slice.to_vec();
+            let result = numbers_of(out_tensor);
 
             iris_tensor_free(out_tensor);
             free(outputs as *mut c_void);
