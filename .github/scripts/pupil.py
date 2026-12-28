@@ -6,22 +6,34 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode
 
 GATE = "Pupil gate"
 HELP = (
     "Use a single line on this pull request.\n\n"
-    "* `@pupil status` shows the current revision and queue state.\n"
-    "* `@pupil why` lists failing jobs. `@pupil health` checks the default branch and scheduled runs.\n"
-    "* `@pupil try` reruns the whole PR workflow. `@pupil retry` retries failed jobs.\n"
+    "Its author and maintainers\n"
+    "* `@pupil status` shows the current revision, its checks and what is missing.\n"
+    "* `@pupil why` lists what failed, with the commands that show it on your computer.\n"
+    "* `@pupil retry` runs the failed jobs again.\n\n"
+    "Maintainers\n"
+    "* `@pupil test <sha>` starts the checks of a first contribution, after a look at its changes.\n"
+    "* `@pupil try` reruns the whole PR workflow. `@pupil health` checks the default branch and scheduled runs.\n"
     "* `@pupil r+ <sha>` queues a green revision. Copy at least 12 hex digits from status.\n"
     "* `@pupil r-` withdraws it from the queue."
 )
+AUTHOR_COMMANDS = ("help", "status", "why", "retry")
+READ_ATTEMPTS = 3
+MOST_ATTEMPTS = 5  # of one run. After that a person should look.
+NO_MACHINE = "was not acquired by Runner"
+RERUN = re.compile(r"cargo test --test [a-z0-9_]{1,80}", re.ASCII)
 QUERY = """
 query($owner:String!, $repo:String!, $number:Int!) {
   repository(owner:$owner,name:$repo) {
+    mergeQueue { id }
     pullRequest(number:$number) {
+      author { login }
       id state isDraft headRefOid baseRefName isInMergeQueue reviewDecision mergeable
       headRefName headRepository { databaseId }
     }
@@ -47,15 +59,23 @@ def api(method, endpoint, body=None):
     cmd = ["gh", "api", "--method", method, endpoint]
     if body is not None:
         cmd.extend(["--input", "-"])
-    try:
-        p = subprocess.run(cmd, input=json.dumps(body) if body is not None else None,
-                           capture_output=True, text=True, timeout=40)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Failure("GitHub CLI unavailable or timed out. Check status before retrying.") from exc
-    if p.returncode:
+    # Reading again does no harm. A write may have arrived although its answer was lost.
+    for attempt in range(READ_ATTEMPTS if method == "GET" else 1, 0, -1):
+        try:
+            p = subprocess.run(cmd, input=json.dumps(body) if body is not None else None,
+                               capture_output=True, encoding="utf-8", timeout=40)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if attempt > 1:
+                continue
+            raise Failure("GitHub CLI unavailable or timed out. Check status before retrying.") from exc
         status = re.search(r"HTTP (\d{3})", p.stderr)
-        code = f" (HTTP {status[1]})" if status else ""
-        raise Failure(f"GitHub rejected the request{code}. Check permissions, queue settings and run age.")
+        if not p.returncode or attempt == 1 or (status and status[1] < "500"):
+            break
+        time.sleep(2)
+    if p.returncode and not status:
+        raise Failure("GitHub did not answer. Check status before retrying.")
+    if p.returncode:
+        raise Failure(f"GitHub rejected the request (HTTP {status[1]}). Check permissions, queue settings and run age.")
     try:
         result = json.loads(p.stdout) if p.stdout.strip() else {}
     except ValueError as exc:
@@ -77,7 +97,8 @@ class Pupil:
         owner, repo = self.repo.split("/")
         result = self.request("POST", "graphql", {"query": QUERY, "variables": {
             "owner": owner, "repo": repo, "number": self.number}})
-        return result["data"]["repository"]["pullRequest"]
+        repository = result["data"]["repository"]
+        return dict(repository["pullRequest"], hasQueue=repository.get("mergeQueue") is not None)
 
     def ci(self, pr):
         # A head commit may be shared by multiple PRs. Some fork runs have an
@@ -110,19 +131,26 @@ class Pupil:
         return len(gates) == 1 and gates[0]["conclusion"] == "success"
 
     def execute(self, text, author):
-        match = re.fullmatch(r"@pupil[ \t]+(help|status|why|health|try|retry|r-|r\+[ \t]+[0-9a-f]{12,40})",
+        match = re.fullmatch(r"@pupil[ \t]+(help|status|why|health|try|retry|r-|(?:r\+|test)[ \t]+[0-9a-f]{12,40})",
                              text.strip(), flags=re.ASCII)
         if not re.fullmatch(r"[A-Za-z0-9-]+", author):
             return None
         permission = self.request("GET", f"{self.root}/collaborators/{author}/permission")
-        if permission["permission"] not in ("admin", "maintain", "write"):
-            return None
-        if not match or match[1] == "help":
+        maintainer = permission["permission"] in ("admin", "maintain", "write")
+        command = match[1].split()[0] if match else "help"
+        pr = None
+        if not maintainer:
+            # The author may ask about the pull request and retry it. Everyone else gets no answer.
+            pr = self.pr()
+            if (pr.get("author") or {}).get("login", "").lower() != author.lower():
+                return None
+            if command not in AUTHOR_COMMANDS:
+                return "Only maintainers can do that. `@pupil help` lists what you can ask."
+        if command == "help":
             return HELP
-        command = match[1].split()[0]
         if command == "health":
             return health_markdown(health(self.repo, self.request))
-        pr = self.pr()
+        pr = pr or self.pr()
         if pr["state"] != "OPEN" or pr["baseRefName"] not in ("master", "main"):
             return "Only open PRs targeting master or main are supported."
         head = pr["headRefOid"]
@@ -140,6 +168,8 @@ class Pupil:
                 return f"Stale approval. Inspect the current revision `{short}` before queueing."
             if queued:
                 return f"`{short}` is already queued."
+            if not pr["hasQueue"]:
+                return "The default branch has no merge queue. Merge on GitHub once its rules are met."
             if pr["isDraft"] or pr["mergeable"] != "MERGEABLE":
                 return "Mark the PR ready and resolve conflicts or wait for GitHub to determine mergeability."
             if pr["reviewDecision"] not in (None, "APPROVED"):
@@ -150,13 +180,26 @@ class Pupil:
         run_id = int(run["id"])
         link = f"[CI run](https://github.com/{self.repo}/actions/runs/{run_id})"
         state = run["conclusion"] or run["status"]
+        waiting = "action_required" in (run["conclusion"], run["status"])
+        if command == "test":
+            if not head.startswith(match[1].split()[1]):
+                return f"Stale approval. Inspect the current revision `{short}` before starting its checks."
+            if not waiting:
+                return f"The checks of `{short}` need no approval. {link} is {state}."
+            self.request("POST", f"{self.root}/actions/runs/{run_id}/approve")
+            return f"Started the checks of `{short}` · {link}."
+        if waiting:
+            return (f"Revision `{short}` · {link} waits until a maintainer has looked at the changes "
+                    "and starts the checks. That is needed for a first contribution.")
         if command == "why":
             problems = failed_jobs(self.repo, run_id, self.request)
-            details = "\n".join(problem_line(item) for item in problems[:12])
-            return f"Revision `{short}` · {link} {state}\n\n" + (details or "No failing jobs reported yet.")
+            return (f"Revision `{short}` · {link} {state}\n\n"
+                    + (explain(problems) or "No failing jobs reported yet."))
         if command == "status":
             gate = "passed" if self.passed(run) else "pending or blocked"
-            return (f"Revision `{short}` · {link} {state} · gate {gate} · "
+            review = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes requested",
+                      "REVIEW_REQUIRED": "waits for a review"}.get(pr["reviewDecision"], "no review needed")
+            return (f"Revision `{short}` · {link} {state} · gate {gate} · {review} · "
                     + ("queued" if queued else "outside queue"))
         if run["status"] != "completed":
             return f"{link} is {state}. Wait for it to finish."
@@ -165,6 +208,8 @@ class Pupil:
                 return "Withdraw this PR before requesting a new test run."
             if command == "retry" and state not in ("failure", "timed_out", "cancelled"):
                 return "No failed jobs to retry. Use `@pupil try` for a full rerun."
+            if not maintainer and run.get("run_attempt", 1) >= MOST_ATTEMPTS:
+                return f"{link} ran {MOST_ATTEMPTS} times. Please ask a maintainer to look at it."
             operation = "rerun" if command == "try" else "rerun-failed-jobs"
             self.request("POST", f"{self.root}/actions/runs/{run_id}/{operation}")
             return f"Requested a {'full rerun' if command == 'try' else 'retry of failed jobs'} for `{short}` · {link}."
@@ -209,18 +254,46 @@ def failed_jobs(repo, run_id, request=api):
                 continue
             step = next((s["name"] for s in job.get("steps", [])
                          if s.get("conclusion") in ("failure", "timed_out")), outcome)
-            result.append(dict(job=job["name"], step=step, outcome=outcome,
-                               url=f"https://github.com/{repo}/actions/runs/{int(run_id)}/job/{int(job['id'])}"))
+            item = dict(job=job["name"], step=step, outcome=outcome, lost=False, rerun=[],
+                        url=f"https://github.com/{repo}/actions/runs/{int(run_id)}/job/{int(job['id'])}")
+            if job["name"] != GATE and len(result) < 20:
+                item.update(notes(repo, job, request))
+            result.append(item)
         if len(jobs) < 100:
             break
     return result
+
+
+def notes(repo, job, request=api):
+    """What GitHub noted at a job: that it got no machine, or how to repeat its failure."""
+    try:
+        noted = request("GET", f"repos/{repo}/check-runs/{int(job['id'])}/annotations?per_page=50")
+    except Failure:
+        return {}  # the answer is still useful without them
+    said = [str(note.get("message", "")) for note in noted]
+    lost = not job.get("steps") and any(NO_MACHINE in text for text in said)
+    # Anyone's test could write a note, so only commands of exactly this form count.
+    return dict(lost=lost, rerun=sorted({text.strip() for text in said if RERUN.fullmatch(text.strip())}))
 
 
 def problem_line(job):
     # No logs, actor mentions or user-provided Markdown in bot responses.
     def safe(value):
         return re.sub(r"[^a-zA-Z0-9 ._()/+-]", " ", value)[:100]
-    return f"- [{safe(job['job'])}]({job['url']}) — {safe(job['step'])}"
+    step = "GitHub had no machine for it" if job.get("lost") else safe(job["step"])
+    return f"- [{safe(job['job'])}]({job['url']}) — {step}"
+
+
+def explain(problems):
+    """The failed jobs, and the commands that show the failures on one's own computer."""
+    shown = [item for item in problems if item["job"] != GATE] or problems
+    lines = [problem_line(item) for item in shown[:12]]
+    if len(shown) > 12:
+        lines.append(f"- and {len(shown) - 12} more")
+    commands = sorted({text for item in shown for text in item.get("rerun", [])})[:12]
+    if commands:
+        lines += ["", "To see it on your computer:", "```sh", *commands, "```"]
+    return "\n".join(lines)
 
 
 def health(repo, request=api, now=None, branch=None):
@@ -333,14 +406,14 @@ def report_health():
 def cli():
     parser = argparse.ArgumentParser(description="Run Pupil locally as the signed-in gh user.")
     parser.add_argument("number", type=int, help="pull request number")
-    parser.add_argument("command", choices=("status", "why", "try", "retry", "r+", "r-"), default="status", nargs="?")
+    parser.add_argument("command", choices=("status", "why", "test", "try", "retry", "r+", "r-"), default="status", nargs="?")
     parser.add_argument("sha", nargs="?")
     parser.add_argument("--repo", default="Eclipse-Softworks/IRIS")
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo) or args.number <= 0:
         parser.error("expected OWNER/REPOSITORY and a positive PR number")
-    if (args.command == "r+") != bool(args.sha) or (args.sha and not re.fullmatch("[a-f0-9]{12,40}", args.sha)):
-        parser.error("only r+ requires the reviewed SHA (12 to 40 hex digits)")
+    if (args.command in ("r+", "test")) != bool(args.sha) or (args.sha and not re.fullmatch("[a-f0-9]{12,40}", args.sha)):
+        parser.error("r+ and test, and only these, require the reviewed SHA (12 to 40 hex digits)")
     actor = api("GET", "user")["login"]
     command = "@pupil " + args.command + (" " + args.sha if args.sha else "")
     reply = Pupil(args.repo, args.number, queue_access=True).execute(command, actor)

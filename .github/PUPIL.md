@@ -18,18 +18,30 @@ python .github/scripts/pupil.py 42 r-
 
 After the workflow reaches the default branch, a collaborator with write permission can also leave one command per new PR comment. Editing a comment or rerunning a command workflow will not repeat a decision.
 
-| Comment | Result |
-| --- | --- |
-| `@pupil help` | Command reference |
-| `@pupil status` | Current head, link to CI, gate and queue state |
-| `@pupil why` | First failing step and job link for each failure on the current PR revision |
-| `@pupil health` | Default branch, scheduled checks and latest release run |
-| `@pupil try` | Rerun the current revision's completed CI workflow |
-| `@pupil retry` | Retry failed jobs in that workflow |
-| `@pupil r+ 0123456789ab` | Enqueue the reviewed revision. Use 12–40 lowercase hex characters |
-| `@pupil r-` | Withdraw the PR from the queue |
+| Comment | Who | Result |
+| --- | --- | --- |
+| `@pupil help` | author, maintainers | Command reference |
+| `@pupil status` | author, maintainers | Current head, link to CI, gate, review and queue state |
+| `@pupil why` | author, maintainers | First failing step and job link for each failure on the current PR revision, and the `cargo test` commands that show it locally |
+| `@pupil retry` | author, maintainers | Retry failed jobs in that workflow. An author can do that until the workflow ran five times |
+| `@pupil test 0123456789ab` | maintainers | Start the checks of a first contribution, for the revision you looked at |
+| `@pupil health` | maintainers | Default branch, scheduled checks and latest release run |
+| `@pupil try` | maintainers | Rerun the current revision's completed CI workflow |
+| `@pupil r+ 0123456789ab` | maintainers | Enqueue the reviewed revision. Use 12–40 lowercase hex characters |
+| `@pupil r-` | maintainers | Withdraw the PR from the queue |
 
-Try and retry require an existing GitHub PR run within the rerun window. Approve a pending fork workflow through GitHub first. Queueing requires an open, mergeable, non-draft PR to master or main, successful CI and a successful **Pupil gate** job. GitHub's review requirements still apply. The enqueue mutation includes the full expected head SHA. If a contributor pushes during approval, inspect the replacement revision before approving it.
+Maintainers are people with write access. Others than these and the author of the pull request get no answer.
+
+## What Pupil does by itself
+
+The workflow **Pupil watch** runs the script of the default branch. It reads what GitHub knows about a pull request and never its files, so a contribution cannot run anything with its permissions.
+
+- **A new pull request** gets labels for the parts it changes. The first one of a contributor also gets a welcome that explains the checks and the review.
+- **A new issue** gets labels for the system and backend chosen in the form.
+- **Failed checks** are told in one comment on the pull request, which is kept up to date. A pull request that is green from the start gets none.
+- **Jobs that got no machine from GitHub,** as happens with macOS, are started again when nothing else has failed, until the workflow ran five times. This also covers Nightly, Runtime Soak and the smoke tests, but not releases.
+
+Try and retry require an existing GitHub PR run within the rerun window. Start a pending fork workflow with `@pupil test` or on GitHub first. Queueing requires an open, mergeable, non-draft PR to master or main, successful CI and a successful **Pupil gate** job. GitHub's review requirements still apply. The enqueue mutation includes the full expected head SHA. If a contributor pushes during approval, inspect the replacement revision before approving it.
 
 ## Activation order
 
@@ -44,7 +56,7 @@ Try and retry require an existing GitHub PR run within the rerun window. Approve
 By default the **Pupil** workflow replies through `github-actions[bot]`. Help, status and reruns use the repository token. Comment-based queue mutations require a separate GitHub App installation so downstream events can trigger required checks. See [workflow trigger rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow) and [the installation token action](https://github.com/actions/create-github-app-token).
 
 - Register a private GitHub App under the organization. Use an available name such as **IRIS Pupil**. Disable webhooks. The workflow receives the comment event.
-- Grant repository Actions, Contents and Pull requests read/write, with the default Metadata read permission. Install only on IRIS. Give it no administrator access or ruleset bypass.
+- Grant repository Actions, Contents and Pull requests read/write, and Checks read, with the default Metadata read permission. Install only on IRIS. Give it no administrator access or ruleset bypass.
 - Save the App private key as the **Actions secret** `PUPIL_PRIVATE_KEY` and its Client ID as **Actions variable** `PUPIL_CLIENT_ID`. Set the variable last. Keep the key outside the working tree. The workflow mints a short-lived token scoped to the current repository.
 - To revert to the built-in identity, remove the variable first, then retire the secret and installation. Disable the Pupil workflow to stop all comment commands. Existing queue entries must be withdrawn separately.
 
