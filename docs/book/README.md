@@ -1,6 +1,6 @@
 # The IRIS Programming Language
 
-Open [the reader](../The-IRIS-Programming-Language.html) in a browser. Download the file first if your repository viewer displays the HTML source. The book, code highlighting, artwork, fonts and search run offline. Keep the [PDF](../The-IRIS-Programming-Language.pdf) beside the HTML for the download button. Links to other repository files assume the usual repository layout.
+Open [the reader](../The-IRIS-Programming-Language.html) in a browser. Download the file first if your repository viewer displays the HTML source. The book, code highlighting, artwork, fonts and search run offline. The build also writes a PDF, which is not in the repository; the download button needs it beside the HTML. Links to other repository files assume the usual repository layout.
 
 Press `/` or `Ctrl+K` (`⌘K` on macOS) to find a heading, phrase or function. Use the arrow keys and Enter to jump to a result. Press Escape to close search. The copy button omits the line numbers. The wrap control changes the display without changing the code. The **Aa** control cycles through three text sizes.
 

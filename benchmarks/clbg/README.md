@@ -50,6 +50,6 @@ python benchmarks/clbg/runner.py
 It needs Windows, `clang`, `rustc`, and PCRE2 for `regex_redux`
 (`pacman -S mingw-w64-ucrt-x86_64-pcre2`). `--suites fasta pidigits` runs some of them and leaves this page
 alone. `python benchmarks/clbg/transparency.py` then writes what the compilers made of the programs to
-[optimization-transparency.md](../../docs/optimization-transparency.md).
+`docs/optimization-transparency.md`.
 
 [The other comparison](../official/README.md) has Go and JavaScript too.
