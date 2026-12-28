@@ -629,6 +629,67 @@ dialog input {flex:1;min-width:0;outline:none!important}
 <p>Replace <code>&quot;IRIS&quot;</code> in the call with your name and run the program again. The assertion catches the change before anything prints. Update the expected greeting, then rerun it.</p>
 </blockquote>
 <h3 id="12-installation-and-toolchain-health"><span class="section-number">1.2</span> Installation and Toolchain Health</h3>
+<h4 id="windows-scoop">Windows: Scoop</h4>
+<p>With <a href="https://scoop.sh">Scoop</a>, add the IRIS bucket once and install from it in PowerShell:</p>
+<figure class="snippet   ">
+    <figcaption><svg class="icon i-shell" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 6 6-6 6m9 0h7"/></svg><span>PowerShell</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1">scoop bucket add <span class="tok-func">iris</span> https:<span class="tok-comment">//github.com/Eclipse-Softworks/scoop-bucket</span></span>
+<span class="line" data-line="2">scoop install <span class="tok-func">iris</span></span></code></pre></figure>
+<h4 id="macos-and-linux-homebrew">macOS and Linux: Homebrew</h4>
+<p>With <a href="https://brew.sh">Homebrew</a>, one command adds the IRIS tap and installs from it:</p>
+<figure class="snippet   ">
+    <figcaption><svg class="icon i-shell" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 6 6-6 6m9 0h7"/></svg><span>Terminal</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1">brew install eclipse<span class="tok-type">-softworks</span>/tap/<span class="tok-func">iris</span></span></code></pre></figure>
+<p>Both packages contain the compiler and the LLVM tools that native programs need, for x64 and ARM64. Homebrew and Scoop put <code>iris</code> on your <code>PATH</code>. Open a new terminal and check it:</p>
+<figure class="snippet   ">
+    <figcaption><svg class="icon i-shell" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 6 6-6 6m9 0h7"/></svg><span>Terminal</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-func">iris</span> <span class="tok-type">--version</span></span>
+<span class="line" data-line="2"><span class="tok-func">iris</span> doctor</span></code></pre></figure>
+<p>Let the same tool update or remove IRIS, so that its records stay right:</p>
+<div class="table-wrap" tabindex="0"><table><thead>
+<tr>
+<th></th>
+<th>Scoop</th>
+<th>Homebrew</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Update</td>
+<td><code>scoop update</code>, then <code>scoop update iris</code></td>
+<td><code>brew update</code>, then <code>brew upgrade iris</code></td>
+</tr>
+<tr>
+<td>Remove</td>
+<td><code>scoop uninstall iris</code></td>
+<td><code>brew uninstall iris</code></td>
+</tr>
+</tbody>
+</table></div>
+<blockquote>
+<p><strong>Which version you get</strong></p>
+<p>Only finished releases are sent to Scoop and Homebrew. A release candidate, such as the 1.1.0-rc6 of this book, is not, so <code>iris --version</code> may show an older version. For a release candidate use the installer below, or build from source.</p>
+</blockquote>
+<h4 id="any-system-the-installer">Any System: the Installer</h4>
+<p>The installer puts the same files into <code>.iris</code> in your home folder. It needs no administrator rights. On Windows, in PowerShell:</p>
+<figure class="snippet   ">
+    <figcaption><svg class="icon i-shell" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 6 6-6 6m9 0h7"/></svg><span>PowerShell</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1">irm https:<span class="tok-comment">//raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.ps1 | iex</span></span></code></pre></figure>
+<p>On macOS and Linux:</p>
+<figure class="snippet   ">
+    <figcaption><svg class="icon i-shell" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 6 6-6 6m9 0h7"/></svg><span>Terminal</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1">curl <span class="tok-type">-fsSL</span> https:<span class="tok-comment">//raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.sh | bash</span></span></code></pre></figure>
+<p>Without a version it takes the newest finished release. To choose one, save the script and pass its tag: <code>.\install.ps1 -Version v1.1.0-rc6</code>, or <code>bash install.sh --version v1.1.0-rc6</code>. The tag has to be on the project's releases page. A download whose checksum does not match is not installed.</p>
 <h4 id="building-from-source">Building from Source</h4>
 <p>To build IRIS from the Eclipse Softworks repository with Cargo (requires Rust 1.88 or newer):</p>
 <figure class="snippet   ">
@@ -648,7 +709,7 @@ dialog input {flex:1;min-width:0;outline:none!important}
 <h4 id="verifying-prerequisites-with-iris-doctor">Verifying Prerequisites with <code>iris doctor</code></h4>
 <p>IRIS parsing, <code>iris check</code>, <code>iris fmt</code>, <code>iris repl</code>, <code>iris lsp</code>, <code>iris pkg</code>, and interpreter execution are completely self-contained. Native builds (<code>iris build</code>, <code>iris run</code>, <code>iris bundle</code>, <code>--emit jit</code>) additionally require:</p>
 <ul>
-<li>A dynamically loadable <strong>LLVM-C</strong> shared library (release bundles ship LLVM <strong>23.1.1</strong>).</li>
+<li>A dynamically loadable <strong>LLVM-C</strong> shared library (release bundles ship LLVM <strong>23.1.1</strong>). IRIS warns about an older one, because programs built with it can crash. <code>iris setup</code> installs the right version, and <code>IRIS_ALLOW_OLD_LLVM=1</code> turns the warning off.</li>
 <li>A linker (<code>lld</code> / <code>ld.lld</code>, or system <code>clang</code> fallback).</li>
 <li>Target C system libraries (MinGW <strong>UCRT64</strong> sysroot on Windows, <code>glibc</code> + <code>libm</code>/<code>pthreads</code> on Linux, Xcode Command Line Tools / Apple SDK on macOS).</li>
 </ul>
@@ -706,6 +767,7 @@ dialog input {flex:1;min-width:0;outline:none!important}
 <span class="line" data-line="3">Remove<span class="tok-type">-Item</span> Env:IRIS_FORCE_INTERP</span>
 <span class="line" data-line="4"><span class="tok-func">iris</span> <span class="tok-type">--emit</span> eval hello.<span class="tok-func">iris</span></span></code></pre></figure>
 <p>Both runs should print the same greeting. Evaluation also displays the return value of <code>main</code>.</p>
+<p><code>iris run</code> keeps the finished program and starts it again as long as nothing has changed: not the file, not the files it brings, and not the compiler. The first run of a program builds it and takes a few seconds; Windows also scans a new executable once. The kept files live in a folder with a size limit, so they need no cleaning. <code>--no-cache</code> builds everything anew.</p>
 <h3 id="14-project-templates"><span class="section-number">1.4</span> Project Templates</h3>
 <p>For anything beyond a single script, scaffold a project using <code>iris new [TEMPLATE] NAME</code>:</p>
 <figure class="snippet   ">
@@ -774,6 +836,7 @@ dialog input {flex:1;min-width:0;outline:none!important}
 <li><strong>Language Server (<code>iris lsp</code>)</strong>: real-time diagnostics (powered by incremental <code>QueryEngine</code> caching), hover types/docstrings/effects, rich completions (including all embedded <code>std.*</code> modules), go-to-definition, find-references, rename, semantic tokens, folding ranges, inlay hints, code actions, and document formatting via <code>iris fmt</code>.</li>
 <li><strong>Debug Adapter (<code>iris dap</code>)</strong>: supports both trace-based interpreter debugging (including time-travel <code>stepBack</code> and <code>reverseContinue</code>) and native DWARF debugging (<code>gdb -i dap</code> / <code>lldb-dap</code>).</li>
 </ul>
+<p><strong>F5</strong> runs the open file at full speed while no breakpoint is set, and prints its output as it appears. Click the gutter beside a statement to set a breakpoint, and F5 records the program and stops there. The extension also completes the functions of the standard library, adds the missing <code>bring</code> line, and opens the library's source when you ask for a definition.</p>
 <p>Set <code>iris.executablePath</code> in VS Code to a stable installed copy of <code>iris</code> (avoid pointing an active LSP server directly at a Cargo build directory you intend to overwrite during <code>cargo build</code>).</p>
 <h4 id="common-mistakes">Common Mistakes</h4>
 <ul>
@@ -911,7 +974,20 @@ Type inference works locally from initializer expressions, literal types, and fu
 </blockquote>
 <h3 id="23-literals-escapes-f-strings-and-explicit-casts"><span class="section-number">2.3</span> Literals, Escapes, F-Strings, and Explicit Casts</h3>
 <h4 id="numeric-and-scientific-notation">Numeric and Scientific Notation</h4>
-<p>Floating-point literals in IRIS <strong>must contain a decimal point</strong>—including scientific notation! Write <code>1.0e-6</code>, <code>2.5E3</code>, or <code>0.000001</code>, rather than <code>1e-6</code> (which parses as an invalid token sequence). Underscore digit separators are not part of scalar literal syntax; write plain digits such as <code>1000000</code>.</p>
+<p>A number with a decimal point or an exponent is an <code>f64</code>; one without is an <code>i64</code>. Underscores may separate digits, and whole numbers can be written in hexadecimal or binary. There is no octal form.</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="2">    <span class="tok-func">assert</span>(<span class="tok-number">1e-6</span> == <span class="tok-number">0.000001</span>)</span>
+<span class="line" data-line="3">    <span class="tok-func">assert</span>(<span class="tok-number">2.5E3</span> == <span class="tok-number">2500.0</span>)</span>
+<span class="line" data-line="4">    <span class="tok-func">assert</span>(<span class="tok-number">1_000_000</span> == <span class="tok-number">1000000</span>)</span>
+<span class="line" data-line="5">    <span class="tok-func">assert</span>(<span class="tok-number">0xff</span> == <span class="tok-number">255</span>)</span>
+<span class="line" data-line="6">    <span class="tok-func">assert</span>(<span class="tok-number">0b1010_0101</span> == <span class="tok-number">165</span>)</span>
+<span class="line" data-line="7">    <span class="tok-func">println</span>(<span class="tok-string">&quot;number literals: ok&quot;</span>)</span>
+<span class="line" data-line="8">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="9">}</span></code></pre></figure>
 <h4 id="string-escapes-and-f-strings">String Escapes and F-Strings</h4>
 <p>Double-quoted string literals support five escape sequences:</p>
 <div class="table-wrap" tabindex="0"><table><thead>
@@ -943,7 +1019,7 @@ Type inference works locally from initializer expressions, literal types, and fu
 </tr>
 </tbody>
 </table></div>
-<p>No other escape codes (such as <code>\'</code> or <code>\0</code>) are accepted inside string literals; an unrecognized escape triggers compile error <code>E0003</code>.</p>
+<p>No other escape codes (such as <code>\'</code> or <code>\0</code>) are accepted inside string literals; an unrecognized escape triggers compile error <code>E0003</code>. In a raw string a backslash is only a backslash, which suits Windows paths and regular expressions: <code>r&quot;C:\temp\new&quot;</code>.</p>
 <p>An f-string can include a field, a function call, or an arithmetic expression. Use a format specifier after the expression to control how the value appears.</p>
 <figure class="snippet numbered  ">
     <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
@@ -1004,6 +1080,27 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="14">    <span class="tok-func">println</span>(<span class="tok-string">&quot;wrapping arithmetic: ok&quot;</span>)</span>
 <span class="line" data-line="15">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="16">}</span></code></pre></figure>
+<p>When a number does not fit any of these types, <code>std.bigint</code> calculates with whole numbers of any size:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">bring</span> std.bigint</span>
+<span class="line" data-line="2"></span>
+<span class="line" data-line="3"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="4">    <span class="tok-keyword">var</span> product = <span class="tok-func">big</span>(<span class="tok-number">1</span>)</span>
+<span class="line" data-line="5">    <span class="tok-keyword">for</span> i <span class="tok-keyword">in</span> <span class="tok-number">1</span>..<span class="tok-number">31</span> {</span>
+<span class="line" data-line="6">        product = product * <span class="tok-func">big</span>(i)</span>
+<span class="line" data-line="7">    }</span>
+<span class="line" data-line="8">    <span class="tok-func">assert</span>(<span class="tok-func">big_text</span>(&amp;product) == <span class="tok-string">&quot;265252859812191058636308480000000&quot;</span>)</span>
+<span class="line" data-line="9"></span>
+<span class="line" data-line="10">    <span class="tok-keyword">val</span> (quotient, rest) = <span class="tok-func">big_divmod</span>(&amp;product, &amp;<span class="tok-func">big</span>(<span class="tok-number">1000007</span>))</span>
+<span class="line" data-line="11">    <span class="tok-func">assert</span>(quotient * <span class="tok-func">big</span>(<span class="tok-number">1000007</span>) + rest == product)</span>
+<span class="line" data-line="12">    <span class="tok-func">assert</span>(<span class="tok-func">big_text</span>(&amp;<span class="tok-func">big_pow</span>(&amp;<span class="tok-func">big</span>(<span class="tok-number">2</span>), <span class="tok-number">100</span>)) == <span class="tok-string">&quot;1267650600228229401496703205376&quot;</span>)</span>
+<span class="line" data-line="13">    <span class="tok-func">println</span>(<span class="tok-string">&quot;big numbers: ok&quot;</span>)</span>
+<span class="line" data-line="14">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="15">}</span></code></pre></figure>
+<p><code>big</code> takes an <code>i64</code>, and <code>big_parse</code> reads decimal digits and gives <code>none()</code> for anything else. The <a href="stdlib-reference.md#bigint">reference</a> lists the other functions, such as <code>big_gcd</code> and <code>big_sqrt</code>. A product takes time in proportion to the digits of the one number times those of the other. That is fine for some thousands of digits, but not for millions.</p>
 <h3 id="25-type-aliases"><span class="section-number">2.5</span> Type Aliases</h3>
 <p>Use <code>type Name = ExistingType</code> to give domain meaning to function pointers, matrices, keys, or compound tuples without runtime overhead:</p>
 <figure class="snippet numbered  ">
@@ -1105,10 +1202,11 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="20">}</span></code></pre></figure>
 <p>Named arguments are reordered cleanly at compile time to match the callee's signature, and missing trailing/gapped arguments with defaults are filled automatically. Builtins and <code>extern def</code> declarations do not expose parameter names, so pass their arguments positionally.</p>
 <h3 id="33-recursion-and-tail-call-optimization"><span class="section-number">3.3</span> Recursion and Tail-Call Optimization</h3>
-<p>IRIS implements <strong>IR-level tail-call optimization (<code>TailCallPass</code>)</strong> inside the standard compiler pipeline, guaranteeing constant stack space on both the native LLVM backend and the SSA interpreter for self-recursive tail calls:</p>
+<p>IRIS implements <strong>IR-level tail-call optimization (<code>TailCallPass</code>)</strong> inside the standard compiler pipeline, so a call in tail position needs no new stack frame, on the native LLVM backend and in the SSA interpreter:</p>
 <ul>
 <li><strong>Self-recursion in tail expression form</strong> lowers directly into a branch back to a fresh loop header inside SSA IR—before loop-invariant code motion (<code>LicmPass</code>), so both the native backend and the interpreter run deep self-recursion in constant stack space.</li>
-<li><strong>Limitation</strong>: <code>TailCallPass</code> rewrites <em>self-recursion</em> whose result returns directly (such as <code>if cond { base } else { self_call(...) }</code>). Mutually recursive cycles between distinct functions are left as normal calls.</li>
+<li><strong>Functions that call each other</strong> in tail position, such as <code>is_even</code> and <code>is_odd</code> below, are joined into one loop if they have the same parameters and the same return type. Otherwise they stay normal calls.</li>
+<li><strong>Limitation</strong>: the result of the call has to be returned directly, as in <code>if cond { base } else { self_call(...) }</code>. In <code>n + self_call(n - 1)</code> there is still an addition to do, so each call needs its frame.</li>
 </ul>
 <figure class="snippet numbered  ">
     <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
@@ -1122,13 +1220,17 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="6">    }</span>
 <span class="line" data-line="7">}</span>
 <span class="line" data-line="8"></span>
-<span class="line" data-line="9"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
-<span class="line" data-line="10">    <span class="tok-keyword">val</span> total = <span class="tok-func">sum_tail</span>(<span class="tok-number">50000</span>, <span class="tok-number">0</span>)</span>
-<span class="line" data-line="11">    <span class="tok-func">assert</span>(total == <span class="tok-number">1250025000</span>)</span>
-<span class="line" data-line="12">    <span class="tok-func">println</span>(<span class="tok-string">&quot;tail call optimization: ok&quot;</span>)</span>
-<span class="line" data-line="13">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
-<span class="line" data-line="14">}</span></code></pre></figure>
-<p>Running 50,000 recursive calls in <code>sum_tail</code> runs in constant stack frames on both native binaries and the interpreter without tripping the default call-depth guard (<code>--max-depth 250</code>).</p>
+<span class="line" data-line="9"><span class="tok-keyword">def</span> <span class="tok-func">is_even</span>(n: <span class="tok-type">i64</span>) <span class="tok-keyword">-&gt;</span> <span class="tok-type">bool</span> { <span class="tok-keyword">if</span> n == <span class="tok-number">0</span> { <span class="tok-number">true</span> } <span class="tok-keyword">else</span> { <span class="tok-func">is_odd</span>(n - <span class="tok-number">1</span>) } }</span>
+<span class="line" data-line="10"><span class="tok-keyword">def</span> <span class="tok-func">is_odd</span>(n: <span class="tok-type">i64</span>) <span class="tok-keyword">-&gt;</span> <span class="tok-type">bool</span> { <span class="tok-keyword">if</span> n == <span class="tok-number">0</span> { <span class="tok-number">false</span> } <span class="tok-keyword">else</span> { <span class="tok-func">is_even</span>(n - <span class="tok-number">1</span>) } }</span>
+<span class="line" data-line="11"></span>
+<span class="line" data-line="12"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="13">    <span class="tok-keyword">val</span> total = <span class="tok-func">sum_tail</span>(<span class="tok-number">50000</span>, <span class="tok-number">0</span>)</span>
+<span class="line" data-line="14">    <span class="tok-func">assert</span>(total == <span class="tok-number">1250025000</span>)</span>
+<span class="line" data-line="15">    <span class="tok-func">assert</span>(<span class="tok-func">is_even</span>(<span class="tok-number">100000</span>))</span>
+<span class="line" data-line="16">    <span class="tok-func">println</span>(<span class="tok-string">&quot;tail call optimization: ok&quot;</span>)</span>
+<span class="line" data-line="17">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="18">}</span></code></pre></figure>
+<p>The 50,000 calls of <code>sum_tail</code> and the 100,000 of <code>is_even</code> need one stack frame each, so they stay below the interpreter's limit for nested calls (<code>--max-depth</code>, 250 by default).</p>
 <h3 id="34-first-class-functions-and-closures"><span class="section-number">3.4</span> First-Class Functions and Closures</h3>
 <p>Functions can be passed by name or constructed inline as <strong>closures</strong> with <code>|params| expr</code> or <code>|params| { ... }</code>. Closures capture outer immutable values cleanly:</p>
 <figure class="snippet numbered  ">
@@ -1149,6 +1251,25 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="12">    <span class="tok-func">println</span>(<span class="tok-string">&quot;closures: ok&quot;</span>)</span>
 <span class="line" data-line="13">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="14">}</span></code></pre></figure>
+<p>A closure keeps a copy of each variable it uses, made at the moment the closure is. Changing the variable later does not change the closure, and a write inside the closure changes only its copy; the compiler points that out (<code>W0005</code>). The same holds for <code>spawn</code> blocks and <code>par for</code>. Lists, maps, atomics and mutexes are shared, not copied, so use one of them for a value that has to come out:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="2">    <span class="tok-keyword">var</span> <span class="tok-keyword">step</span> = <span class="tok-number">5</span></span>
+<span class="line" data-line="3">    <span class="tok-keyword">val</span> advance = |x: <span class="tok-type">i64</span>| x + <span class="tok-keyword">step</span></span>
+<span class="line" data-line="4">    <span class="tok-keyword">step</span> = <span class="tok-number">100</span></span>
+<span class="line" data-line="5">    <span class="tok-func">assert</span>(<span class="tok-func">advance</span>(<span class="tok-number">1</span>) == <span class="tok-number">6</span>)</span>
+<span class="line" data-line="6"></span>
+<span class="line" data-line="7">    <span class="tok-keyword">val</span> count = <span class="tok-type">atomic</span>(<span class="tok-number">0</span>)</span>
+<span class="line" data-line="8">    <span class="tok-keyword">val</span> note = |n: <span class="tok-type">i64</span>| { <span class="tok-func">atomic_add</span>(count, n) }</span>
+<span class="line" data-line="9">    <span class="tok-func">note</span>(<span class="tok-number">2</span>)</span>
+<span class="line" data-line="10">    <span class="tok-func">note</span>(<span class="tok-number">3</span>)</span>
+<span class="line" data-line="11">    <span class="tok-func">assert</span>(<span class="tok-func">atomic_load</span>(count) == <span class="tok-number">5</span>)</span>
+<span class="line" data-line="12">    <span class="tok-func">println</span>(<span class="tok-string">&quot;copies: ok&quot;</span>)</span>
+<span class="line" data-line="13">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="14">}</span></code></pre></figure>
 <p>For closures whose bodies allocate, perform I/O, or accept effect-polymorphic callbacks under <code>--strict-effects</code>, use pipe-arrow syntax with an optional effect clause: <code>|x: i64| -&gt; i64 effect alloc</code>.</p>
 <h3 id="35-modules-visibility-and-transitive-imports"><span class="section-number">3.5</span> Modules, Visibility, and Transitive Imports</h3>
 <p>IRIS organizes code across files and embedded standard libraries via <code>bring</code>:</p>
@@ -1167,6 +1288,7 @@ Type inference works locally from initializer expressions, literal types, and fu
 <li><code>pub bring &quot;submod.iris&quot;</code> (or <code>pub bring std.ui_theme</code>) <strong>re-exports</strong> a brought module's public functions, records, choices, and type aliases to downstream files—just like <code>std.ui</code> re-exports <code>std.ui_theme</code>, <code>std.ui_protocol</code>, <code>std.ui_motion</code>, <code>std.ui_icons</code>, <code>std.ui_layout</code>, and <code>std.ui_widgets</code> so callers only need <code>bring std.ui</code>.</li>
 </ul>
 <p>Attempting to call a private helper in another file fails at compile time with <code>E0100</code>, naming the module and instructing you to add <code>pub</code>. Writing the file's name first, <code>math_helpers.clamp(x)</code>, does not get around this, and a private type is reported as <code>E0111</code>.</p>
+<p>A brought file cannot use what the program declares; pass it as an argument, or move it to a file that both bring. If two brought files export the same name, <code>area(3)</code> calls the one of the file brought first, and the compiler warns about it (<code>W0006</code>). Write <code>left.area(3)</code> or <code>right.area(3)</code> to choose.</p>
 <blockquote>
 <p><strong>Choosing an imported trait</strong></p>
 <p>If <code>left.iris</code> and <code>right.iris</code> both declare <code>Measure</code>, write <code>dyn left.Measure</code> or <code>dyn right.Measure</code>. A local <code>Measure</code> takes precedence. Without a local declaration, an unqualified <code>dyn Measure</code> is ambiguous (<code>E0108</code>) in either import order.</p>
@@ -1319,12 +1441,10 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="34">}</span></code></pre></figure>
 <p><code>loop { ... }</code> also supports breaking directly when a sentinel state is reached, and early <code>return</code> immediately unwinds out of nested loops and exits the enclosing function cleanly.</p>
 <h3 id="44-logical-and-bitwise-operators"><span class="section-number">4.4</span> Logical and Bitwise Operators</h3>
-<p>IRIS supports both symbolic boolean operators and readable keyword forms:</p>
 <div class="table-wrap" tabindex="0"><table><thead>
 <tr>
 <th>Operation</th>
-<th>Symbolic</th>
-<th>Keyword Equivalent</th>
+<th>Written</th>
 <th>Behavior</th>
 </tr>
 </thead>
@@ -1332,24 +1452,22 @@ Type inference works locally from initializer expressions, literal types, and fu
 <tr>
 <td>Logical AND</td>
 <td><code>a &amp;&amp; b</code></td>
-<td><code>a and b</code></td>
-<td>Short-circuits if <code>a</code> is <code>false</code></td>
+<td><code>b</code> is not evaluated if <code>a</code> is <code>false</code></td>
 </tr>
 <tr>
 <td>Logical OR</td>
 <td><code>a || b</code></td>
-<td><code>a or b</code></td>
-<td>Short-circuits if <code>a</code> is <code>true</code></td>
+<td><code>b</code> is not evaluated if <code>a</code> is <code>true</code></td>
 </tr>
 <tr>
 <td>Logical NOT</td>
 <td><code>!a</code></td>
-<td><code>not a</code></td>
 <td>Inverts <code>bool</code></td>
 </tr>
 </tbody>
 </table></div>
-<p>Bitwise operations on integers use explicit functions rather than <code>&amp;</code>/<code>|</code> symbols (which are reserved for references and closure parameter lists):</p>
+<p>There are no words <code>and</code>, <code>or</code> and <code>not</code>; the compiler offers the right symbol if you write one.</p>
+<p>Bitwise operations on integers are functions. <code>&amp;</code> makes a reference and <code>|</code> encloses the parameters of a closure, so neither joins two values: <code>flags &amp; 8</code> is error <code>E0005</code>, which points to <code>band</code>.</p>
 <figure class="snippet numbered  ">
     <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
     <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
@@ -1394,7 +1512,8 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="18">}</span></code></pre></figure>
 <h4 id="common-mistakes-3">Common Mistakes</h4>
 <ul>
-<li><strong>Using <code>..=</code> in <code>for</code> loops</strong>: <code>..=</code> is an inclusive range pattern for <code>when</code> arms (<code>1..=9</code>). For <code>for</code> loops, write exclusive <code>0..n</code> (so <code>0..10</code> visits <code>0..9</code>, or <code>0..11</code> visits <code>0..10</code>).</li>
+<li><strong>Being off by one</strong>: <code>for i in 0..n</code> stops before <code>n</code>. Write <code>0..=n</code> to include it, as in the pattern <code>1..=9</code> of a <code>when</code> arm.</li>
+<li><strong>Two statements on one line</strong>: put a <code>;</code> between them, <code>val a = 1; val b = 2</code>. A line break needs none. Without either, the error is <code>E0005</code>.</li>
 <li><strong>Omitting <code>else</code> on a value-producing <code>if</code></strong>: <code>val x = if cond { 1 }</code> fails with <code>E0119</code>; supply <code>else { 0 }</code>.</li>
 <li><strong>Chaining comparisons (<code>0 &lt; x &lt; 10</code>)</strong>: comparisons do not chain. Write <code>0 &lt; x &amp;&amp; x &lt; 10</code>.</li>
 </ul>
@@ -1547,6 +1666,54 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="21">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="22">}</span></code></pre></figure>
 <p>Notice <code>map_get(m, key)</code> returns <code>option&lt;V&gt;</code> (<code>some(value)</code> or <code>none()</code>), preventing missing-key crashes. Notice also that constructing an empty <code>list()</code> or <code>map()</code> without initializers requires a binding type annotation such as <code>: list&lt;i64&gt;</code> or <code>: map&lt;str, i64&gt;</code> (<code>E0207</code> otherwise).</p>
+<p><code>map_entries</code> gives the keys with their values, and <code>??</code> supplies the value for a key that is not there yet. Keys come in a fixed order that does not depend on when they were added: numbers by size, everything else by its text.</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="2">    <span class="tok-keyword">val</span> words = [<span class="tok-string">&quot;pear&quot;</span>, <span class="tok-string">&quot;fig&quot;</span>, <span class="tok-string">&quot;pear&quot;</span>, <span class="tok-string">&quot;apple&quot;</span>, <span class="tok-string">&quot;fig&quot;</span>, <span class="tok-string">&quot;pear&quot;</span>]</span>
+<span class="line" data-line="3">    <span class="tok-keyword">val</span> counts: <span class="tok-type">map</span>&lt;<span class="tok-type">str</span>, <span class="tok-type">i64</span>&gt; = <span class="tok-type">map</span>()</span>
+<span class="line" data-line="4">    <span class="tok-keyword">for</span> word <span class="tok-keyword">in</span> words {</span>
+<span class="line" data-line="5">        <span class="tok-func">map_set</span>(counts, word, (<span class="tok-func">map_get</span>(counts, word) ?? <span class="tok-number">0</span>) + <span class="tok-number">1</span>)</span>
+<span class="line" data-line="6">    }</span>
+<span class="line" data-line="7">    <span class="tok-keyword">for</span> (word, count) <span class="tok-keyword">in</span> <span class="tok-func">map_entries</span>(counts) {</span>
+<span class="line" data-line="8">        <span class="tok-func">println</span>(<span class="tok-string">f&quot;{word}: {count}&quot;</span>)</span>
+<span class="line" data-line="9">    }</span>
+<span class="line" data-line="10">    <span class="tok-func">assert</span>(<span class="tok-func">sorted_keys</span>(counts) == [<span class="tok-string">&quot;apple&quot;</span>, <span class="tok-string">&quot;fig&quot;</span>, <span class="tok-string">&quot;pear&quot;</span>])</span>
+<span class="line" data-line="11"></span>
+<span class="line" data-line="12">    <span class="tok-keyword">val</span> sizes: <span class="tok-type">map</span>&lt;<span class="tok-type">i64</span>, <span class="tok-type">str</span>&gt; = <span class="tok-type">map</span>()</span>
+<span class="line" data-line="13">    <span class="tok-func">map_set</span>(sizes, <span class="tok-number">10</span>, <span class="tok-string">&quot;large&quot;</span>)</span>
+<span class="line" data-line="14">    <span class="tok-func">map_set</span>(sizes, <span class="tok-number">2</span>, <span class="tok-string">&quot;small&quot;</span>)</span>
+<span class="line" data-line="15">    <span class="tok-func">assert</span>(<span class="tok-func">map_keys</span>(sizes) == [<span class="tok-number">2</span>, <span class="tok-number">10</span>])</span>
+<span class="line" data-line="16">    <span class="tok-func">println</span>(<span class="tok-string">&quot;counting: ok&quot;</span>)</span>
+<span class="line" data-line="17">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="18">}</span></code></pre></figure>
+<p>Lists of records can be sorted when the record says what <code>&lt;</code> means. Equal elements keep their order:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">record</span> <span class="tok-type">Task</span> { priority: <span class="tok-type">i64</span>, title: <span class="tok-type">str</span> }</span>
+<span class="line" data-line="2"></span>
+<span class="line" data-line="3"><span class="tok-keyword">impl</span> <span class="tok-type">Ord</span> <span class="tok-keyword">for</span> <span class="tok-type">Task</span> {</span>
+<span class="line" data-line="4">    <span class="tok-keyword">def</span> <span class="tok-func">lt</span>(<span class="tok-keyword">self</span>: &amp;<span class="tok-type">Task</span>, other: &amp;<span class="tok-type">Task</span>) <span class="tok-keyword">-&gt;</span> <span class="tok-type">bool</span> {</span>
+<span class="line" data-line="5">        <span class="tok-keyword">return</span> <span class="tok-keyword">self</span>.priority &lt; other.priority</span>
+<span class="line" data-line="6">    }</span>
+<span class="line" data-line="7">}</span>
+<span class="line" data-line="8"></span>
+<span class="line" data-line="9"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="10">    <span class="tok-keyword">val</span> tasks: <span class="tok-type">list</span>&lt;<span class="tok-type">Task</span>&gt; = [</span>
+<span class="line" data-line="11">        <span class="tok-type">Task</span> { priority: <span class="tok-number">2</span>, title: <span class="tok-string">&quot;docs&quot;</span> },</span>
+<span class="line" data-line="12">        <span class="tok-type">Task</span> { priority: <span class="tok-number">1</span>, title: <span class="tok-string">&quot;fix&quot;</span> },</span>
+<span class="line" data-line="13">        <span class="tok-type">Task</span> { priority: <span class="tok-number">2</span>, title: <span class="tok-string">&quot;tests&quot;</span> },</span>
+<span class="line" data-line="14">    ]</span>
+<span class="line" data-line="15">    <span class="tok-func">list_sort</span>(tasks)</span>
+<span class="line" data-line="16">    <span class="tok-func">assert</span>(tasks[<span class="tok-number">0</span>].title == <span class="tok-string">&quot;fix&quot;</span>)</span>
+<span class="line" data-line="17">    <span class="tok-func">assert</span>(tasks[<span class="tok-number">1</span>].title == <span class="tok-string">&quot;docs&quot;</span> &amp;&amp; tasks[<span class="tok-number">2</span>].title == <span class="tok-string">&quot;tests&quot;</span>)</span>
+<span class="line" data-line="18">    <span class="tok-func">println</span>(<span class="tok-string">&quot;sorted: ok&quot;</span>)</span>
+<span class="line" data-line="19">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="20">}</span></code></pre></figure>
 <h3 id="55-sets-deques-heaps-queues-bitsets-and-buffers"><span class="section-number">5.5</span> Sets, Deques, Heaps, Queues, BitSets, and Buffers</h3>
 <p>Beyond lists and maps, the embedded standard library supplies specialized containers tuned for distinct access patterns:</p>
 <div class="table-wrap" tabindex="0"><table><thead>
@@ -1584,7 +1751,7 @@ Type inference works locally from initializer expressions, literal types, and fu
 </tr>
 <tr>
 <td><code>std.buffer</code></td>
-<td><code>ByteBuffer</code>, <code>byte_buffer_from_str(s)</code>, <code>byte_buffer_from_hex(h)</code></td>
+<td><code>ByteBuffer</code>, <code>byte_buffer_from_str(s)</code>, <code>byte_buffer_from_hex(h)</code>, <code>input_bytes()</code>, <code>output_bytes(b)</code></td>
 <td><code>byte_buffer_read_u16_be</code>, <code>byte_buffer_read_u32_be</code>, <code>byte_buffer_slice</code>, <code>byte_buffer_to_hex</code></td>
 </tr>
 </tbody>
@@ -1615,6 +1782,30 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="19">    <span class="tok-func">println</span>(<span class="tok-string">&quot;specialized collections: ok&quot;</span>)</span>
 <span class="line" data-line="20">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="21">}</span></code></pre></figure>
+<p>For files and streams that are not text, use a <code>list&lt;u8&gt;</code>. It takes one byte for each element, and <code>std.buffer</code> reads and writes such lists as they are: <code>input_bytes</code> takes everything from standard input, and <code>output_bytes</code> adds nothing and changes nothing. <code>text_of_bytes</code> gives <code>none()</code> for bytes that are not UTF-8.</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">bring</span> std.buffer</span>
+<span class="line" data-line="2"></span>
+<span class="line" data-line="3"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="4">    <span class="tok-keyword">val</span> bytes = <span class="tok-func">bytes_of_text</span>(<span class="tok-string">&quot;IRIS é\n&quot;</span>)</span>
+<span class="line" data-line="5">    <span class="tok-func">assert</span>(<span class="tok-func">len</span>(bytes) == <span class="tok-number">8</span>)</span>
+<span class="line" data-line="6">    <span class="tok-keyword">var</span> lines = <span class="tok-number">0</span></span>
+<span class="line" data-line="7">    <span class="tok-keyword">for</span> i <span class="tok-keyword">in</span> <span class="tok-number">0</span>..<span class="tok-func">len</span>(bytes) {</span>
+<span class="line" data-line="8">        <span class="tok-keyword">if</span> bytes[i] == <span class="tok-number">10</span> {</span>
+<span class="line" data-line="9">            lines = lines + <span class="tok-number">1</span></span>
+<span class="line" data-line="10">        }</span>
+<span class="line" data-line="11">    }</span>
+<span class="line" data-line="12">    <span class="tok-func">assert</span>(lines == <span class="tok-number">1</span>)</span>
+<span class="line" data-line="13">    <span class="tok-func">assert</span>(<span class="tok-func">output_bytes</span>(&amp;bytes))</span>
+<span class="line" data-line="14">    <span class="tok-func">assert</span>((<span class="tok-func">text_of_bytes</span>(&amp;bytes) ?? <span class="tok-string">&quot;&quot;</span>) == <span class="tok-string">&quot;IRIS é\n&quot;</span>)</span>
+<span class="line" data-line="15"></span>
+<span class="line" data-line="16">    <span class="tok-keyword">val</span> broken: <span class="tok-type">list</span>&lt;<span class="tok-type">u8</span>&gt; = [<span class="tok-number">73</span>, <span class="tok-number">255</span>]</span>
+<span class="line" data-line="17">    <span class="tok-func">assert</span>(<span class="tok-func">is_none</span>(<span class="tok-func">text_of_bytes</span>(&amp;broken)))</span>
+<span class="line" data-line="18">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="19">}</span></code></pre></figure>
 <h3 id="56-strings-formatting-regular-expressions-and-datetime"><span class="section-number">5.6</span> Strings, Formatting, Regular Expressions, and DateTime</h3>
 <p>IRIS includes UTF-8 string primitives globally, rich Unicode/text helpers in <code>std.string</code>, <code>std.unicode</code>, and <code>std.fmt</code>, regex builtins, and calendar/clock utilities in <code>std.time</code>:</p>
 <figure class="snippet numbered long ">
@@ -1649,7 +1840,20 @@ Type inference works locally from initializer expressions, literal types, and fu
 <span class="line" data-line="26">    <span class="tok-func">println</span>(<span class="tok-string">&quot;strings, regex, and time: ok&quot;</span>)</span>
 <span class="line" data-line="27">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="28">}</span></code></pre></figure>
-<p>For Unicode code-point iteration and UTF-8 scalar handling beyond ASCII byte helpers, import <code>std.unicode</code>.</p>
+<p><code>to_upper</code>, <code>to_lower</code> and <code>trim</code> follow Unicode 17, and <code>\u{..}</code> writes a character by its number:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="2">    <span class="tok-func">assert</span>(<span class="tok-func">to_upper</span>(<span class="tok-string">&quot;straße café&quot;</span>) == <span class="tok-string">&quot;STRASSE CAFÉ&quot;</span>)</span>
+<span class="line" data-line="3">    <span class="tok-func">assert</span>(<span class="tok-string">&quot;caf\u{e9}&quot;</span> == <span class="tok-string">&quot;café&quot;</span>)</span>
+<span class="line" data-line="4">    <span class="tok-func">assert</span>(<span class="tok-func">trim</span>(<span class="tok-string">&quot;\u{2003}wide\u{a0}&quot;</span>) == <span class="tok-string">&quot;wide&quot;</span>)</span>
+<span class="line" data-line="5">    <span class="tok-func">println</span>(<span class="tok-string">&quot;unicode text: ok&quot;</span>)</span>
+<span class="line" data-line="6">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="7">}</span></code></pre></figure>
+<p><code>len</code> counts bytes, and so do padding and truncating. To go through the characters of a text, import <code>std.unicode</code>.</p>
+<p>No pattern can make a regular expression search hang: the time grows with the length of the text. In native code, <code>regex_find_all</code> and <code>regex_replace_all</code> search texts of about 1 MB and more with several threads. The matches are the same.</p>
 <h4 id="common-mistakes-4">Common Mistakes</h4>
 <ul>
 <li><strong>Treating <code>set_add</code> or <code>set_bit</code> as mutating in place</strong>: functional-style stdlib collection helpers (<code>set_add</code>, <code>heap_push</code>, <code>set_bit</code>, <code>enqueue</code>) return the updated value. Reassign <code>s = set_add(s, x)</code> or thread the returned value forward.</li>
@@ -2145,6 +2349,7 @@ Type inference works locally from initializer expressions, literal types, and fu
 <p><strong>Tier 1 — Compiler-Inserted Reference Counting + Cycle Collector</strong>:
 Strings, lists, maps, options, results, channels, mutexes, atomics, closures, tensors, and native records (<code>IRIS_RC_NATIVE_OBJECT</code>) are reference-counted. <code>GcAnnotatePass</code> inserts <code>retain</code>/<code>release</code> calls at <strong>last use</strong>, freeing short-lived values promptly, while a Bacon–Rajan cycle collector reclaims reference cycles.
 <em>(Note: because <code>dyn Trait</code> wrappers hold raw pointers to wrapped records, records are reclaimed via the RC table's native-object destructor and cycle collector rather than raw last-use pointer free.)</em></p>
+<p>A tree or another choice that the program only builds, takes apart with <code>when</code> and drops needs no counts in native code. Its nodes lie close together, and the whole tree is freed at once (<a href="#183-benchmarking-profiling-and-optimization">what that needs</a>).</p>
 </li>
 <li>
 <p><strong>Tier 2 — Explicit Arena Frame Pools (<code>ui_frame_pool</code>)</strong>:
@@ -2446,6 +2651,39 @@ The cooperative executor supports non-blocking wakeups for timers, channels, <co
 <span class="line" data-line="7">    <span class="tok-func">println</span>(<span class="tok-string">&quot;par for: ok&quot;</span>)</span>
 <span class="line" data-line="8">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="9">}</span></code></pre></figure>
+<p>The threads take the passes in shares, and each takes its next share when it is ready for it. The thread that starts the loop works too. So the order of the passes is not fixed, and a slow pass holds up only the thread that runs it.</p>
+<p>One <code>atomic</code> that every pass changes makes the threads wait for each other. When the passes are short, divide the work into parts, let each part calculate on its own, and join the results at the end:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">bring</span> std.collections</span>
+<span class="line" data-line="2"></span>
+<span class="line" data-line="3"><span class="tok-keyword">def</span> <span class="tok-func">steps</span>(start: <span class="tok-type">i64</span>) <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="4">    <span class="tok-keyword">var</span> n = start</span>
+<span class="line" data-line="5">    <span class="tok-keyword">var</span> count = <span class="tok-number">0</span></span>
+<span class="line" data-line="6">    <span class="tok-keyword">while</span> n != <span class="tok-number">1</span> {</span>
+<span class="line" data-line="7">        n = <span class="tok-keyword">if</span> n % <span class="tok-number">2</span> == <span class="tok-number">0</span> { n / <span class="tok-number">2</span> } <span class="tok-keyword">else</span> { <span class="tok-number">3</span> * n + <span class="tok-number">1</span> }</span>
+<span class="line" data-line="8">        count = count + <span class="tok-number">1</span></span>
+<span class="line" data-line="9">    }</span>
+<span class="line" data-line="10">    <span class="tok-keyword">return</span> count</span>
+<span class="line" data-line="11">}</span>
+<span class="line" data-line="12"></span>
+<span class="line" data-line="13"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="14">    <span class="tok-keyword">val</span> limit = <span class="tok-number">30000</span></span>
+<span class="line" data-line="15">    <span class="tok-keyword">val</span> parts = <span class="tok-number">4</span> * <span class="tok-func">thread_count</span>()</span>
+<span class="line" data-line="16">    <span class="tok-keyword">val</span> best: <span class="tok-type">list</span>&lt;<span class="tok-type">i64</span>&gt; = <span class="tok-func">list_repeat</span>(<span class="tok-number">0</span>, parts)</span>
+<span class="line" data-line="17">    <span class="tok-keyword">par</span> <span class="tok-keyword">for</span> part <span class="tok-keyword">in</span> <span class="tok-number">0</span>..parts {</span>
+<span class="line" data-line="18">        <span class="tok-keyword">var</span> longest = <span class="tok-number">0</span></span>
+<span class="line" data-line="19">        <span class="tok-keyword">for</span> n <span class="tok-keyword">in</span> part * limit / parts + <span class="tok-number">1</span>..(part + <span class="tok-number">1</span>) * limit / parts + <span class="tok-number">1</span> {</span>
+<span class="line" data-line="20">            longest = <span class="tok-func">max</span>(longest, <span class="tok-func">steps</span>(n))</span>
+<span class="line" data-line="21">        }</span>
+<span class="line" data-line="22">        best[part] = longest</span>
+<span class="line" data-line="23">    }</span>
+<span class="line" data-line="24">    <span class="tok-func">assert</span>(<span class="tok-func">unwrap</span>(<span class="tok-func">list_max</span>(best)) == <span class="tok-number">307</span>)</span>
+<span class="line" data-line="25">    <span class="tok-func">println</span>(<span class="tok-string">&quot;shares: ok&quot;</span>)</span>
+<span class="line" data-line="26">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="27">}</span></code></pre></figure>
 <p>Notice how <code>par for</code> accepts flag-selected acceleration without changing source logic:</p>
 <ul>
 <li><strong>Default native (<code>iris build</code> / <code>iris run</code>)</strong>: executes iterations concurrently across worker threads with closure captures marshaled safely.</li>
@@ -2468,7 +2706,59 @@ The cooperative executor supports non-blocking wakeups for timers, channels, <co
 <span class="line" data-line="7">    <span class="tok-func">println</span>(<span class="tok-string">&quot;atomics: ok&quot;</span>)</span>
 <span class="line" data-line="8">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="9">}</span></code></pre></figure>
+<p>An <code>atomic</code> holds any type of number. <code>atomic_add</code> stops the program with <code>E0409</code> when a sum does not fit the type, as <code>+</code> does:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="2">    <span class="tok-keyword">val</span> level: <span class="tok-type">atomic</span>&lt;<span class="tok-type">u8</span>&gt; = <span class="tok-type">atomic</span>(<span class="tok-number">250</span>)</span>
+<span class="line" data-line="3">    <span class="tok-func">atomic_add</span>(level, <span class="tok-number">5</span>)</span>
+<span class="line" data-line="4">    <span class="tok-func">assert</span>(<span class="tok-func">atomic_load</span>(level) == <span class="tok-number">255</span>)</span>
+<span class="line" data-line="5">    <span class="tok-keyword">val</span> total: <span class="tok-type">atomic</span>&lt;<span class="tok-type">f64</span>&gt; = <span class="tok-type">atomic</span>(<span class="tok-number">0.0</span>)</span>
+<span class="line" data-line="6">    <span class="tok-keyword">par</span> <span class="tok-keyword">for</span> i <span class="tok-keyword">in</span> <span class="tok-number">0</span>..<span class="tok-number">100</span> { <span class="tok-func">atomic_add</span>(total, <span class="tok-number">0.5</span>) }</span>
+<span class="line" data-line="7">    <span class="tok-func">assert</span>(<span class="tok-func">atomic_load</span>(total) == <span class="tok-number">50.0</span>)</span>
+<span class="line" data-line="8">    <span class="tok-func">println</span>(<span class="tok-string">&quot;every type of number: ok&quot;</span>)</span>
+<span class="line" data-line="9">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="10">}</span></code></pre></figure>
 <p>When coordinating shared multi-field state or serialized resource access across threads, use <code>mutex&lt;T&gt;</code> (<code>mutex_new</code>, <code>mutex_lock</code>, <code>mutex_unlock</code>) or communicate exclusively over typed <code>chan&lt;T&gt;</code> queues.</p>
+<p>A <code>var</code> at the top level of a file is program state, which every function can use. It has no lock, so the compiler refuses a change of it that another thread could run into (<code>E0108</code>). Keep such state in a <code>mutex</code> or an <code>atomic</code>:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">var</span> seen: mutex&lt;<span class="tok-type">list</span>&lt;<span class="tok-type">i64</span>&gt;&gt; = <span class="tok-func">mutex_new</span>(<span class="tok-type">list</span>())</span>
+<span class="line" data-line="2"><span class="tok-keyword">var</span> calls: <span class="tok-type">atomic</span>&lt;<span class="tok-type">i64</span>&gt; = <span class="tok-type">atomic</span>(<span class="tok-number">0</span>)</span>
+<span class="line" data-line="3"></span>
+<span class="line" data-line="4"><span class="tok-keyword">def</span> <span class="tok-func">note</span>(n: <span class="tok-type">i64</span>) {</span>
+<span class="line" data-line="5">    <span class="tok-keyword">val</span> numbers = <span class="tok-func">mutex_lock</span>(seen)</span>
+<span class="line" data-line="6">    <span class="tok-func">push</span>(numbers, n)</span>
+<span class="line" data-line="7">    <span class="tok-func">mutex_unlock</span>(seen)</span>
+<span class="line" data-line="8">    <span class="tok-func">atomic_add</span>(calls, <span class="tok-number">1</span>)</span>
+<span class="line" data-line="9">}</span>
+<span class="line" data-line="10"></span>
+<span class="line" data-line="11"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="12">    <span class="tok-keyword">par</span> <span class="tok-keyword">for</span> i <span class="tok-keyword">in</span> <span class="tok-number">0</span>..<span class="tok-number">100</span> { <span class="tok-func">note</span>(i) }</span>
+<span class="line" data-line="13">    <span class="tok-func">assert</span>(<span class="tok-func">atomic_load</span>(calls) == <span class="tok-number">100</span>)</span>
+<span class="line" data-line="14">    <span class="tok-keyword">val</span> numbers = <span class="tok-func">mutex_lock</span>(seen)</span>
+<span class="line" data-line="15">    <span class="tok-func">assert</span>(<span class="tok-func">len</span>(numbers) == <span class="tok-number">100</span>)</span>
+<span class="line" data-line="16">    <span class="tok-func">mutex_unlock</span>(seen)</span>
+<span class="line" data-line="17">    <span class="tok-func">println</span>(<span class="tok-string">&quot;program state: ok&quot;</span>)</span>
+<span class="line" data-line="18">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="19">}</span></code></pre></figure>
+<p>A pass of a <code>par for</code> may also write its own element of a list of numbers, without a lock:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="2">    <span class="tok-keyword">val</span> input: <span class="tok-type">list</span>&lt;<span class="tok-type">f64</span>&gt; = [<span class="tok-number">1.0</span>, <span class="tok-number">2.0</span>, <span class="tok-number">3.0</span>]</span>
+<span class="line" data-line="3">    <span class="tok-keyword">val</span> doubled: <span class="tok-type">list</span>&lt;<span class="tok-type">f64</span>&gt; = [<span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>]</span>
+<span class="line" data-line="4">    <span class="tok-keyword">par</span> <span class="tok-keyword">for</span> i <span class="tok-keyword">in</span> <span class="tok-number">0</span>..<span class="tok-func">len</span>(input) { doubled[i] = input[i] * <span class="tok-number">2.0</span> }</span>
+<span class="line" data-line="5">    <span class="tok-func">assert</span>(doubled[<span class="tok-number">2</span>] == <span class="tok-number">6.0</span>)</span>
+<span class="line" data-line="6">    <span class="tok-func">println</span>(<span class="tok-string">&quot;own element: ok&quot;</span>)</span>
+<span class="line" data-line="7">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="8">}</span></code></pre></figure>
 <h4 id="common-mistakes-9">Common Mistakes</h4>
 <ul>
 <li><strong>Calling <code>recv(ch)</code> on the main thread when nobody calls <code>send(ch, ...)</code></strong>: deadlocks execution until interrupted. Ensure a producer runs inside <code>spawn</code> or check non-blockingly with <code>std.async.try_recv</code>.</li>
@@ -2564,11 +2854,34 @@ The cooperative executor supports non-blocking wakeups for timers, channels, <co
 <span class="line" data-line="11">    <span class="tok-func">assert</span>(<span class="tok-func">list_len</span>(pending) == <span class="tok-number">1</span>)</span>
 <span class="line" data-line="12">    <span class="tok-func">assert</span>(<span class="tok-func">list_get</span>(<span class="tok-func">list_get</span>(pending, <span class="tok-number">0</span>), <span class="tok-number">0</span>) == <span class="tok-string">&quot;write docs&quot;</span>)</span>
 <span class="line" data-line="13"></span>
-<span class="line" data-line="14">    <span class="tok-func">sql_close</span>(db)</span>
-<span class="line" data-line="15">    <span class="tok-func">println</span>(<span class="tok-string">&quot;sqlite: ok&quot;</span>)</span>
-<span class="line" data-line="16">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
-<span class="line" data-line="17">}</span></code></pre></figure>
-<p>Always keep values out of raw SQL strings using <code>sql_exec_params</code> and <code>sql_query_params</code>. Parameter binding avoids SQL injection cleanly and prevents quote-escaping bugs. Give one value for each <code>?</code>, and one statement for each call; anything else fails with -1, or with no rows for a query.</p>
+<span class="line" data-line="14">    <span class="tok-func">assert</span>(<span class="tok-func">list_len</span>(<span class="tok-func">sql_query</span>(db, <span class="tok-string">&quot;SELECT title FROM task&quot;</span>)) == <span class="tok-number">0</span>)</span>
+<span class="line" data-line="15">    <span class="tok-func">assert</span>(<span class="tok-func">sql_error</span>() == <span class="tok-string">&quot;no such table: task&quot;</span>)</span>
+<span class="line" data-line="16"></span>
+<span class="line" data-line="17">    <span class="tok-func">sql_close</span>(db)</span>
+<span class="line" data-line="18">    <span class="tok-func">println</span>(<span class="tok-string">&quot;sqlite: ok&quot;</span>)</span>
+<span class="line" data-line="19">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="20">}</span></code></pre></figure>
+<p>Always keep values out of raw SQL strings using <code>sql_exec_params</code> and <code>sql_query_params</code>. Parameter binding avoids SQL injection cleanly and prevents quote-escaping bugs. Give one value for each <code>?</code>, and one statement for each call; anything else fails with -1, or with no rows for a query. A query without a match gives no rows either: <code>sql_error()</code> is empty then, and otherwise says what went wrong. (<code>db_error()</code> is the same without <code>bring std.sql</code>.)</p>
+<p>Several threads may use one database, and each sees the errors of its own calls:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">bring</span> std.sql</span>
+<span class="line" data-line="2"></span>
+<span class="line" data-line="3"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="4">    <span class="tok-keyword">val</span> db = <span class="tok-func">sql_open</span>(<span class="tok-string">&quot;:memory:&quot;</span>)</span>
+<span class="line" data-line="5">    <span class="tok-func">assert</span>(db != <span class="tok-number">0</span>)</span>
+<span class="line" data-line="6">    <span class="tok-func">assert</span>(<span class="tok-func">sql_exec</span>(db, <span class="tok-string">&quot;CREATE TABLE marks (n INTEGER)&quot;</span>) &gt;= <span class="tok-number">0</span>)</span>
+<span class="line" data-line="7">    <span class="tok-keyword">par</span> <span class="tok-keyword">for</span> i <span class="tok-keyword">in</span> <span class="tok-number">0</span>..<span class="tok-number">100</span> {</span>
+<span class="line" data-line="8">        <span class="tok-func">assert</span>(<span class="tok-func">sql_exec_params</span>(db, <span class="tok-string">&quot;INSERT INTO marks VALUES (?)&quot;</span>, <span class="tok-type">list</span>(<span class="tok-func">to_str</span>(i))) &gt;= <span class="tok-number">0</span>)</span>
+<span class="line" data-line="9">    }</span>
+<span class="line" data-line="10">    <span class="tok-keyword">val</span> rows = <span class="tok-func">sql_query</span>(db, <span class="tok-string">&quot;SELECT COUNT(*), SUM(n) FROM marks&quot;</span>)</span>
+<span class="line" data-line="11">    <span class="tok-func">assert</span>(rows[<span class="tok-number">0</span>][<span class="tok-number">0</span>] == <span class="tok-string">&quot;100&quot;</span> &amp;&amp; rows[<span class="tok-number">0</span>][<span class="tok-number">1</span>] == <span class="tok-string">&quot;4950&quot;</span>)</span>
+<span class="line" data-line="12">    <span class="tok-func">sql_close</span>(db)</span>
+<span class="line" data-line="13">    <span class="tok-func">println</span>(<span class="tok-string">&quot;one database, several threads: ok&quot;</span>)</span>
+<span class="line" data-line="14">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="15">}</span></code></pre></figure>
 <h3 id="114-key-value-storage-cryptography-and-visualization"><span class="section-number">11.4</span> Key-Value Storage, Cryptography, and Visualization</h3>
 <p>For persistent flat configs, cryptographic checksums, HMAC authentication, and crisp charting exports, IRIS includes:</p>
 <ul>
@@ -2642,7 +2955,7 @@ The cooperative executor supports non-blocking wakeups for timers, channels, <co
   <circle cx="174" cy="10" r="5" fill="#ffb834"/>
 </svg></div>
     <h3 id="121-inside-the-compiler-pipeline-and-ssa-ir"><span class="section-number">12.1</span> Inside the Compiler Pipeline and SSA IR</h3>
-<p>IRIS compiles source text into a block-parameter SSA IR (<code>IrModule</code>, inspired by MLIR—using basic block parameters rather than phi nodes) and transforms it through a <strong>20-pass standard pipeline</strong> (<code>build_standard_pipeline()</code> in <code>src/pass/mod.rs</code>):</p>
+<p>IRIS compiles source text into a block-parameter SSA IR (<code>IrModule</code>, inspired by MLIR—using basic block parameters rather than phi nodes) and transforms it through a <strong>22-pass standard pipeline</strong> (<code>build_standard_pipeline()</code> in <code>src/pass/mod.rs</code>):</p>
 <div class="table-wrap" tabindex="0"><table><thead>
 <tr>
 <th>Order</th>
@@ -2658,96 +2971,106 @@ The cooperative executor supports non-blocking wakeups for timers, channels, <co
 </tr>
 <tr>
 <td>2</td>
+<td><code>DeriveOpsPass</code> (<code>DeriveOps</code>)</td>
+<td>Writes the functions that turn records, choices and arrays into text and JSON, and compare tuples and arrays</td>
+</tr>
+<tr>
+<td>3</td>
 <td><code>TypeInferPass</code> (<code>type-infer</code>)</td>
 <td>Resolves remaining local types across blocks and expressions</td>
 </tr>
 <tr>
-<td>3</td>
+<td>4</td>
 <td><code>MonoPass</code> (<code>mono</code>)</td>
 <td>Monomorphizes generic functions and const-generic records</td>
 </tr>
 <tr>
-<td>4</td>
+<td>5</td>
 <td><code>CfgBorrowCheckerPass</code> (<code>cfg_borrow_checker</code>)</td>
 <td>Runs CFG non-lexical lifetime borrow, move, and projection checks</td>
 </tr>
 <tr>
-<td>5</td>
+<td>6</td>
 <td><code>DropElaborationPass</code> (<code>drop_elaboration</code>)</td>
 <td>Emits explicit <code>EnterScope</code>, <code>ExitScope</code>, and <code>Drop</code> instructions</td>
 </tr>
 <tr>
-<td>6</td>
+<td>7</td>
+<td><code>TapePass</code> (<code>Tape</code>)</td>
+<td>Follows the numbers that <code>tape</code> watches, for <code>backward</code> and <code>grad</code></td>
+</tr>
+<tr>
+<td>8</td>
 <td><code>ShapeCheckPass</code> (<code>shape-check</code>)</td>
 <td>Verifies tensor ranks and symbolic dimensions statically</td>
 </tr>
 <tr>
-<td>7</td>
+<td>9</td>
 <td><code>InlinePass</code> (<code>inline</code>)</td>
 <td>Inlines small hot functions</td>
 </tr>
 <tr>
-<td>8</td>
+<td>10</td>
 <td><code>ConstFoldPass</code> (<code>const-fold</code>)</td>
 <td>Folds safe constants (deferring overflowing ops to trap with <code>E0409</code>)</td>
 </tr>
 <tr>
-<td>9</td>
+<td>11</td>
 <td><code>CopyPropPass</code> (<code>copy-prop</code>)</td>
 <td>Eliminates trivial copies</td>
 </tr>
 <tr>
-<td>10</td>
+<td>12</td>
 <td><code>TailCallPass</code> (<code>tail-call</code>)</td>
-<td>Lowers self-recursive tail expressions into SSA loops before LICM</td>
+<td>Turns tail calls, also those between functions with the same signature, into loops before LICM</td>
 </tr>
 <tr>
-<td>11</td>
+<td>13</td>
 <td><code>LicmPass</code> (<code>licm</code>)</td>
 <td>Hoists loop-invariant computations (seeing new TCO loops!)</td>
 </tr>
 <tr>
-<td>12</td>
+<td>14</td>
 <td><code>LoopUnrollPass</code> (<code>loop-unroll</code>)</td>
 <td>Unrolls small fixed-trip loops</td>
 </tr>
 <tr>
-<td>13</td>
+<td>15</td>
 <td><code>StrengthReducePass</code> (<code>strength-reduce</code>)</td>
 <td>Simplifies expensive integer/address operations</td>
 </tr>
 <tr>
-<td>14</td>
+<td>16</td>
 <td><code>MlFusionPass</code> (<code>ml-fusion</code>)</td>
 <td>Cancels double transposes/negations and collapses redundant reshapes</td>
 </tr>
 <tr>
-<td>15</td>
+<td>17</td>
 <td><code>OptPass</code> (<code>opt</code>)</td>
 <td>Dead code elimination, common subexpressions, op expansion</td>
 </tr>
 <tr>
-<td>16</td>
+<td>18</td>
 <td><code>ExhaustivePass</code> (<code>exhaustive</code>)</td>
 <td>Checks pattern-matching exhaustiveness (<code>E0210</code>)</td>
 </tr>
 <tr>
-<td>17</td>
+<td>19</td>
 <td><code>GcAnnotatePass</code> (<code>GcAnnotate</code>)</td>
 <td>Inserts RC <code>retain</code> / <code>release</code> calls at last use</td>
 </tr>
 <tr>
-<td>18</td>
+<td>20</td>
 <td><code>FramePoolScopePass</code> (<code>frame_pool_scope</code>)</td>
 <td>Guarantees <code>iris_ui_pool_destroy</code> runs on <code>Return</code>/<code>Panic</code> paths</td>
 </tr>
 <tr>
-<td>19</td>
+<td>21</td>
 <td><code>IrLintPass</code> (<code>lint</code>)</td>
 <td>Emits structural IR diagnostics</td>
 </tr>
 <tr>
-<td>20</td>
+<td>22</td>
 <td><code>AsyncLowerPass</code> (<code>async-lower</code>)</td>
 <td>Lowers <code>async def</code> functions into pollable state machines after GC annotation</td>
 </tr>
@@ -2802,6 +3125,30 @@ The cooperative executor supports non-blocking wakeups for timers, channels, <co
 <span class="line" data-line="10">    <span class="tok-func">println</span>(<span class="tok-string">&quot;ffi cells: ok&quot;</span>)</span>
 <span class="line" data-line="11">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="12">}</span></code></pre></figure>
+<p><code>c_call_f64</code>, <code>c_call_i32</code> and their like take a list of typed arguments and give a <code>result</code>, so a
+missing function or library is an error instead of a number. <code>OwnedLib</code> and <code>OwnedCell</code> close and free
+by themselves:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">bring</span> std.ffi</span>
+<span class="line" data-line="2"></span>
+<span class="line" data-line="3"><span class="tok-keyword">def</span> <span class="tok-func">hypotenuse</span>(a: <span class="tok-type">f64</span>, b: <span class="tok-type">f64</span>) <span class="tok-keyword">-&gt;</span> <span class="tok-type">result</span>&lt;<span class="tok-type">f64</span>, <span class="tok-type">str</span>&gt; <span class="tok-keyword">effect</span> ffi, alloc {</span>
+<span class="line" data-line="4">    <span class="tok-keyword">val</span> m = <span class="tok-type">OwnedLib</span> { <span class="tok-keyword">handle</span>: <span class="tok-func">lib_open_any</span>(&amp;<span class="tok-type">list</span>(<span class="tok-string">&quot;msvcrt.dll&quot;</span>, <span class="tok-string">&quot;libm.so.6&quot;</span>, <span class="tok-string">&quot;libSystem.dylib&quot;</span>))? }</span>
+<span class="line" data-line="5">    <span class="tok-keyword">val</span> squares = <span class="tok-func">c_call_f64</span>(m.<span class="tok-keyword">handle</span>, <span class="tok-string">&quot;pow&quot;</span>, &amp;<span class="tok-type">list</span>(<span class="tok-type">CArg</span>.<span class="tok-type">Real</span>(a), <span class="tok-type">CArg</span>.<span class="tok-type">Real</span>(<span class="tok-number">2.0</span>)))?</span>
+<span class="line" data-line="6">        + <span class="tok-func">c_call_f64</span>(m.<span class="tok-keyword">handle</span>, <span class="tok-string">&quot;pow&quot;</span>, &amp;<span class="tok-type">list</span>(<span class="tok-type">CArg</span>.<span class="tok-type">Real</span>(b), <span class="tok-type">CArg</span>.<span class="tok-type">Real</span>(<span class="tok-number">2.0</span>)))?</span>
+<span class="line" data-line="7">    <span class="tok-keyword">return</span> <span class="tok-func">c_call_f64</span>(m.<span class="tok-keyword">handle</span>, <span class="tok-string">&quot;sqrt&quot;</span>, &amp;<span class="tok-type">list</span>(<span class="tok-type">CArg</span>.<span class="tok-type">Real</span>(squares)))</span>
+<span class="line" data-line="8">}</span>
+<span class="line" data-line="9"></span>
+<span class="line" data-line="10"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="11">    <span class="tok-func">assert</span>(<span class="tok-func">hypotenuse</span>(<span class="tok-number">3.0</span>, <span class="tok-number">4.0</span>).<span class="tok-func">unwrap</span>() == <span class="tok-number">5.0</span>)</span>
+<span class="line" data-line="12">    <span class="tok-func">println</span>(<span class="tok-string">&quot;typed calls: ok&quot;</span>)</span>
+<span class="line" data-line="13">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="14">}</span></code></pre></figure>
+<p>A call takes up to 24 arguments. <code>py_call_json</code> calls a function of a Python module with arguments
+as JSON and gives its answer as JSON: <code>py_call_json(&quot;math&quot;, &quot;hypot&quot;, &quot;[3, 4]&quot;)</code> gives <code>5.0</code>. An
+object instead of a list passes the arguments by name.</p>
 <ol start="3">
 <li>
 <p><strong>Automated Header Binding (<code>iris bindgen</code>)</strong>: generate <code>.iris</code> FFI wrappers directly from C/C++ headers (including C++ classes/overloads via <code>--cpp --shim-out shim.cpp</code>):</p>
@@ -2923,7 +3270,7 @@ The cooperative executor supports non-blocking wakeups for timers, channels, <co
 <p>When designing differentiable physics rollouts or multi-step simulations for reverse-mode AD, keep two numerical hygiene habits in mind:</p>
 <ul>
 <li><strong>Guard denominators against zero</strong>: add a small softening term before <code>sqrt(...)</code> (for example <code>sqrt(dx * dx + dy * dy + 0.002)</code>) so <code>1 / (2 * sqrt(r2))</code> never emits <code>NaN</code> during <code>backward(...)</code>.</li>
-<li><strong>Initialize step-by-step accumulators cleanly</strong>: write <code>0.000001</code> or <code>1.0e-6</code> with a decimal point before <code>e</code> when tuning tolerances and <code>Adam</code> epsilons.</li>
+<li><strong>Initialize step-by-step accumulators cleanly</strong>: start sums at <code>0.0</code>, not <code>0</code>, and write tolerances and <code>Adam</code> epsilons such as <code>1e-8</code> as <code>f64</code> literals.</li>
 </ul>
 <h3 id="133-differentiable-tensors-in-standard-tensor"><span class="section-number">13.3</span> Differentiable Tensors in Standard Tensor</h3>
 <p>When optimizing vectors, matrices, or neural layers rather than scalar parameters, import <code>std.tensor</code> and build graphs with <code>DiffTensor</code>:</p>
@@ -3176,7 +3523,12 @@ The cooperative executor supports non-blocking wakeups for timers, channels, <co
 <span class="line" data-line="18">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
 <span class="line" data-line="19">}</span></code></pre></figure>
 <h3 id="152-ros-2-robotics-integration"><span class="section-number">15.2</span> ROS 2 Robotics Integration</h3>
-<p><code>std.ros2</code> provides direct robotics primitives—geometry transforms (<code>Vector3</code>, <code>Quaternion</code>, <code>Pose</code>, <code>Transform</code>, <code>transform_point</code>, <code>transform_inverse</code>), QoS profiles (<code>qos_sensor_data</code>, <code>qos_control</code>), and live middleware bindings to <strong><code>rclcpp</code></strong>, <strong><code>rclcpp_action</code></strong>, <strong><code>rclcpp_lifecycle</code></strong>, and <strong><code>tf2_ros</code></strong> via a thin C-ABI bridge (<code>iris_ros2.dll</code> / <code>libiris_ros2.so</code>).</p>
+<p><code>std.ros2</code> provides direct robotics primitives—geometry transforms (<code>Vector3</code>, <code>Quaternion</code>, <code>Pose</code>, <code>Transform</code>, <code>transform_point</code>, <code>transform_inverse</code>), QoS profiles (<code>qos_sensor_data</code>, <code>qos_control</code>), and live middleware bindings to <strong><code>rclcpp</code></strong>, <strong><code>rclcpp_action</code></strong>, <strong><code>rclcpp_lifecycle</code></strong>, and <strong><code>tf2_ros</code></strong> via a thin C-ABI bridge (<code>iris_ros2.dll</code> / <code>libiris_ros2.so</code>). Three things help a robot that calculates for long (<a href="ros2-build.md">details</a>):</p>
+<ul>
+<li><code>context_serve(ctx)</code> gives the context a thread of its own. It takes in what arrives while the program calculates.</li>
+<li>Several threads can take events. <code>group_create(ctx)</code> and <code>group_add(group, source)</code> keep the events of some sources, such as the parts of one arm, to one thread at a time.</li>
+<li>QoS profiles can carry a deadline, a lifespan and liveliness. An <code>EVENT_QOS</code> tells when a deadline was missed, or when the profiles of the two sides do not match.</li>
+</ul>
 <p>Offline geometry and QoS helpers work anywhere with zero ROS installation:</p>
 <figure class="snippet numbered  ">
     <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
@@ -3235,7 +3587,8 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <li><strong>Gate 6 — Shadow canary</strong>: baseline and candidate run identical canary cases; promotion requires strictly improved pass counts and lower aggregate error.</li>
 <li><strong>Gate 7 — Verified activation &amp; audit chain</strong>: LLVM ORC JIT compiles the verified candidate, atomically activates a lease-guarded generation (preserving 8 rollback generations by default via <code>HotSwapLease</code>), and appends a canonical hash-chained JSONL entry verified against an independently stored <code>--audit-head</code> checkpoint (with optional HMAC-SHA256 authentication).</li>
 </ol>
-<p>Related subcommands extend governed evolution across continuous loops (<code>iris evolve-live</code>), live state-carrying HTTP services (<code>iris evolve-serve</code>), genetic AST policy search (<code>iris evolve-search</code>), SLA-monitoring autonomic daemons (<code>iris service-daemon</code>), and explicit opt-in unrestricted host replacement (<code>iris evolve-unrestricted</code>, documented separately for self-modifying host engines).</p>
+<p>A program keeps its state across an upgrade. Every top-level <code>var</code> that the new version declares with the same type is carried over before the switch, and a rollback can take the current values back. This works for numbers, text, lists, maps, options, results, tuples, fixed arrays, records and choices in any combination, and for what an <code>atomic</code> or a <code>mutex</code> holds. Functions, <code>dyn</code> values, channels, tasks, tensors and records with a <code>drop</code> start afresh, and the receipt names them. A variable that changes its type is refused at Gate 2: give the new one a new name. In a scenario you can set the state as JSON. An upgrade has to do better than the running version in at least one scenario step. <code>--min-improved-steps 0</code> also accepts one that does as well, such as a rewrite. <a href="governed-evolution.md">Governed evolution</a> has the details.</p>
+<p>Related subcommands extend governed evolution across continuous loops (<code>iris evolve-live</code>), live state-carrying HTTP services (<code>iris evolve-serve</code>, with <code>--live-sandbox</code> each version runs in a restricted process of its own), genetic AST policy search (<code>iris evolve-search</code>), SLA-monitoring autonomic daemons (<code>iris service-daemon</code>), and explicit opt-in unrestricted host replacement (<code>iris evolve-unrestricted</code>, documented separately for self-modifying host engines).</p>
 <h4 id="common-mistakes-14">Common Mistakes</h4>
 <ul>
 <li><strong>Expecting <code>std.meta</code> inside a standalone <code>iris build</code> binary</strong>: compiler-hosted metaprogramming returns <code>meta_available() == false</code> in AOT binaries; run hosted edits with <code>IRIS_FORCE_INTERP=1</code> or drive evolution via <code>iris evolve</code> / <code>crates/iris_ffi</code>.</li>
@@ -3261,7 +3614,7 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <li><strong>Pure IRIS layer (<code>std.ui*</code>)</strong>: constructs immediate-mode widget trees (<code>UiTree</code>), runs iterative flexbox/grid box-constraint layout (<code>BoxConstraints</code>), hit-tests pointer/keyboard events into <code>UiState</code>, animates springs (<code>std.ui_motion</code>), and encodes compact binary vector commands (<code>DrawBuffer</code>).</li>
 <li><strong>Native Rust host (<code>iris_ui_host</code>)</strong>: manages OS windows and DPI scaling (<code>winit</code>), presents pixels with zero-allocation framebuffer reuse (<code>softbuffer</code>), rasterizes 2D anti-aliased paths, rounded rectangles, gradients, shadows, SVG icons, arcs, and live camera frames (<code>tiny-skia</code> SIMD), shapes text cleanly (<code>cosmic-text</code> layout cache), and synchronizes screen-reader accessibility trees (<code>accesskit</code>).</li>
 </ul>
-<p>Importing <code>bring std.ui</code> transitively re-exports all six UI submodules (<code>std.ui_theme</code>, <code>std.ui_protocol</code>, <code>std.ui_motion</code>, <code>std.ui_icons</code>, <code>std.ui_layout</code>, and <code>std.ui_widgets</code>). Because layout and rendering are separated cleanly from OS event pumping, you can render any UI tree straight to an <strong>SVG string (<code>ui_render_svg</code>)</strong>, an <strong>HTML mirror</strong>, or an <strong>offscreen PNG snapshot (<code>--headless-snapshot</code>)</strong> for automated tests without opening a visible desktop window.</p>
+<p>Importing <code>bring std.ui</code> transitively re-exports all six UI submodules (<code>std.ui_theme</code>, <code>std.ui_protocol</code>, <code>std.ui_motion</code>, <code>std.ui_icons</code>, <code>std.ui_layout</code>, and <code>std.ui_widgets</code>). Larger controls are separate, so that small programs stay small: <code>std.ui_text</code> sets formatted text and formulas, <code>std.ui_views</code> shows long lists and tables, <code>std.ui_pickers</code> picks dates, times and colours, <code>std.ui_document</code> keeps an editable text with undo, and <code>std.ui_designer</code> is a canvas to arrange items on. <code>std.ui_studio</code> brings them together. Because layout and rendering are separated cleanly from OS event pumping, you can render any UI tree straight to an <strong>SVG string (<code>ui_render_svg</code>)</strong>, an <strong>HTML mirror</strong>, or an <strong>offscreen PNG snapshot (<code>--headless-snapshot</code>)</strong> for automated tests without opening a visible desktop window.</p>
 <h3 id="162-scaffolding-a-desktop-app-and-running-the-frame-loop"><span class="section-number">16.2</span> Scaffolding a Desktop App and Running the Frame Loop</h3>
 <p>Start a desktop application cleanly using the <code>ui</code> project template:</p>
 <figure class="snippet   ">
@@ -3443,7 +3796,7 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <li><code>ui_text_area(tree, key, text, placeholder, min_h)</code> — 5th parameter is <code>min_h: f64</code>!</li>
 </ul>
 </li>
-<li><strong>Telemetry &amp; Visualization</strong>: <code>ui_stat_card</code> (<code>StatSpec</code>), <code>ui_bar_chart</code> (<code>BarChartSpec</code>), <code>ui_line_chart</code> (<code>ChartSeries</code>), <code>ui_sparkline</code>, <code>ui_progress_bar</code>, <code>ui_progress_ring</code>, <code>ui_spinner</code>, <code>ui_avatar</code>, <code>ui_breadcrumb</code>, <code>ui_image</code> (<code>ImageSpec</code>), <code>ui_radar_scope</code>.</li>
+<li><strong>Telemetry &amp; Visualization</strong>: <code>ui_stat_card</code> (<code>StatSpec</code>), <code>ui_bar_chart</code> (<code>BarChartSpec</code>), <code>ui_line_chart</code> (<code>ChartSeries</code>, with round values on both axes and an <code>x_label</code>), <code>ui_sparkline</code>, <code>ui_progress_bar</code>, <code>ui_progress_ring</code>, <code>ui_spinner</code>, <code>ui_avatar</code>, <code>ui_breadcrumb</code>, <code>ui_image</code> (<code>ImageSpec</code>), <code>ui_radar_scope</code>.</li>
 <li><strong>Overlays &amp; Transient Notifications</strong>: <code>ui_modal(tree, key, title, open, action, children)</code>, <code>ui_drawer(...)</code>, and floating toast notifications via <code>ui_state_push_toast(...)</code>.</li>
 </ul>
 <h3 id="166-smooth-springs-animations-and-frame-pool-memory-safety"><span class="section-number">16.6</span> Smooth Springs, Animations, and Frame-Pool Memory Safety</h3>
@@ -3578,6 +3931,7 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <ul>
 <li><strong><code>ui_native_camera_open(lib, device_index, req_w, req_h, synthetic_only)</code></strong>: opens device <code>device_index</code> using Windows Media Foundation dynamically on Windows (or activates synthetic sensor stream when <code>synthetic_only = true</code> or no hardware camera is present), returning a positive 1-based <code>cam_id</code>.</li>
 <li><strong><code>ui_native_camera_info(lib, cam_id) -&gt; UiCameraInfo</code></strong>: reports live frame <code>width</code>, <code>height</code>, <code>mode</code> (<code>0=Offline</code>, <code>1=Live</code>, <code>2=Synthetic</code>), monotonic sequence <code>seq</code>, and OS <code>device_name</code> (for example <code>&quot;Lenovo EasyCamera&quot;</code>).</li>
+<li><strong><code>ui_native_camera_timing(lib, cam_id) -&gt; option&lt;UiCameraTiming&gt;</code></strong>: how old the newest picture is (<code>age_ms</code>), the time between pictures (<code>interval_ms</code>), and how many were <code>taken</code> and <code>lost</code>. Use it to measure the delay from the camera to your result.</li>
 <li><strong><code>draw_cmd_camera_frame(buf, rect, cam_id, mirror, tint_mode)</code></strong>: blits the latest decoded RGBA camera frame straight onto any <code>UiRect</code> inside <code>DrawBuffer</code> with optional mirroring and optical tint modes (<code>0=RGB</code>, <code>1=NVG</code>, <code>2=FLIR</code>, <code>3=Slate</code>).</li>
 <li><strong><code>ui_native_camera_sample_grid(lib, cam_id, grid_w, grid_h, mirror, out_cell)</code></strong>: downsamples the latest frame into an FFI <code>out_cell</code> byte buffer (<code>4..=512</code> resolution) for real-time IRIS computer-vision loops (frame differencing, centroid saliency, optical motion scoring) without marshaling full-HD pixels through script objects every tick!</li>
 <li><strong><code>ui_native_camera_set_sim_target(...)</code></strong> &amp; <strong><code>ui_native_camera_close(lib, cam_id)</code></strong>: inject deterministic moving synthetic targets for headless integration tests and tear down capture cleanly.</li>
@@ -3591,7 +3945,7 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <li><strong>Poll events instead of blocking unconditionally during active motion</strong>: use <code>ui_native_poll(lib, 0)</code> or short timeouts while <code>ui_state_has_active_transitions(ui_st)</code> or live simulation/camera capture is active, and longer waits when purely idle.</li>
 <li><strong>Re-use <code>DrawBuffer</code> and detach cleanly</strong>: pre-allocate <code>draw_buf_new(...)</code> outside the loop and never let persistent data leak onto the frame pool.</li>
 </ol>
-<p><em>(Reference benchmark from this codebase: after clip-mask dirty bounding, fast scanline camera blitting, and release host staging, <code>projects/target_takedown</code> renders 36 headless frames including camera decode, CV grid analysis, HUD widgets, and PNG encode in ~1.37 s / ~38 ms per frame, down from 14.67 s debug/unoptimized).</em></p>
+<p>For a measured example, see the <a href="../projects/round_tracker/README.md">round tracker</a>. In December 2026 its window drew 63 pictures a second on an 8-core Ryzen with Windows, used about 5% of the processor and 39 MB of memory, and had new positions 1.9 ms after a picture arrived. The pictures were drawn by the program, not taken by a camera, and a larger window costs more.</p>
 <h3 id="174-desktop-manifest-configuration-and-gui-builds"><span class="section-number">17.4</span> Desktop Manifest Configuration and GUI Builds</h3>
 <p>Configure standalone desktop properties in the <code>[app]</code> section of <code>iris.toml</code>:</p>
 <figure class="snippet numbered  ">
@@ -3793,9 +4147,147 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <p>Measure compilation and execution timings objectively with <strong><code>iris bench</code></strong> and <strong><code>iris profile</code></strong>:</p>
 <ul>
 <li><strong><code>iris bench &lt;file.iris&gt; [-n ITERATIONS]</code></strong>: runs 3 warmup passes followed by <code>ITERATIONS</code> (default <code>10</code>) measured runs, reporting minimum, maximum, mean, median, and standard deviation of each phase: parsing the file and what it brings, compiling to IR, building the native program, and running it.</li>
-<li><strong><code>iris profile &lt;file.iris&gt;</code></strong>: runs the program in the interpreter and reports, for each function, its calls, its time with and without the functions it calls, and its instructions. <code>--svg FILE</code> writes a flame graph and <code>--folded FILE</code> the stacks for other viewers. The proportions can differ in native code, and threads that the program starts are not measured.</li>
+<li><strong><code>iris profile &lt;file.iris&gt;</code></strong>: runs the program in the interpreter and reports, for each function, its calls, its time with and without the functions it calls, and its instructions. <code>--svg FILE</code> writes a flame graph and <code>--folded FILE</code> the stacks for other viewers. Threads that the program starts are measured too: their times are added to the table, and the flame graph shows them under <code>[threads]</code>. The proportions can differ in native code.</li>
+<li><strong>The interpreter and native code</strong> give the same results, but not at the same speed. The interpreter compiles in no time and is quick enough for tests and small programs: a loop of a million steps takes about 0.04 s. A program that calculates a lot is still several times faster in native code, and more so when it works with lists, records or gradients (<a href="known-issues.md#rc1-capability-boundaries-2026-09-01">measurements</a>).</li>
 <li><strong>Native acceleration flags</strong>: combine <code>--simd</code>, <code>--pgo-generate</code> + <code>--pgo-use FILE</code>, and (on release builds) <code>--release</code> UI host libraries after measuring baseline hotspots.</li>
 </ul>
+<p>To measure inside a running program, use <code>std.telemetry</code>. A meter keeps the mean, the extremes and the percentiles of a value, a rate counts how often something happens, and <code>process_usage</code> reads the processor time and memory of the program itself:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-keyword">bring</span> std.telemetry</span>
+<span class="line" data-line="2"></span>
+<span class="line" data-line="3"><span class="tok-keyword">def</span> <span class="tok-func">work</span>(n: <span class="tok-type">i64</span>) <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="4">    <span class="tok-keyword">var</span> sum = <span class="tok-number">0</span></span>
+<span class="line" data-line="5">    <span class="tok-keyword">for</span> i <span class="tok-keyword">in</span> <span class="tok-number">0</span>..n { sum = sum + i % <span class="tok-number">7</span> }</span>
+<span class="line" data-line="6">    <span class="tok-keyword">return</span> sum</span>
+<span class="line" data-line="7">}</span>
+<span class="line" data-line="8"></span>
+<span class="line" data-line="9"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="10">    <span class="tok-keyword">var</span> <span class="tok-keyword">step</span> = <span class="tok-func">meter_new</span>(<span class="tok-string">&quot;step&quot;</span>, <span class="tok-string">&quot;ms&quot;</span>)</span>
+<span class="line" data-line="11">    <span class="tok-keyword">for</span> _ <span class="tok-keyword">in</span> <span class="tok-number">0</span>..<span class="tok-number">50</span> {</span>
+<span class="line" data-line="12">        <span class="tok-keyword">val</span> began = <span class="tok-func">clock_ms</span>()</span>
+<span class="line" data-line="13">        <span class="tok-func">assert</span>(<span class="tok-func">work</span>(<span class="tok-number">1000</span>) == <span class="tok-number">2997</span>)</span>
+<span class="line" data-line="14">        <span class="tok-func">meter_add</span>(&amp;<span class="tok-keyword">mut</span> <span class="tok-keyword">step</span>, <span class="tok-func">clock_ms</span>() - began)</span>
+<span class="line" data-line="15">    }</span>
+<span class="line" data-line="16">    <span class="tok-keyword">val</span> figures = <span class="tok-func">meter_figures</span>(&amp;<span class="tok-keyword">step</span>)</span>
+<span class="line" data-line="17">    <span class="tok-func">assert</span>(figures.count == <span class="tok-number">50</span>)</span>
+<span class="line" data-line="18">    <span class="tok-func">assert</span>(figures.least &lt;= figures.mean &amp;&amp; figures.mean &lt;= figures.most)</span>
+<span class="line" data-line="19">    <span class="tok-func">println</span>(<span class="tok-func">meter_text</span>(&amp;<span class="tok-keyword">step</span>))</span>
+<span class="line" data-line="20">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="21">}</span></code></pre></figure>
+<h4 id="what-is-fast-and-what-is-not">What Is Fast and What Is Not</h4>
+<ul>
+<li>Reading and writing the elements of a list is cheap, also through a <code>&amp;mut</code> parameter.</li>
+<li>Writing one field of a record is cheap in native code when nothing else holds the record. If something does, the record is copied first, and the interpreter always copies. In a loop that runs millions of times, a record in a list costs the most: take it out, change it, and put it back at the end.</li>
+<li>Whole-number arithmetic checks for overflow. <code>wrapping_add</code> and its relatives do not.</li>
+<li>A list of <code>i64</code>, <code>f64</code> or <code>u8</code> holds the plain numbers, and a <code>u8</code> takes one byte. A list of anything else holds a small object for each element.</li>
+<li>A <code>map&lt;i64, i64&gt;</code> is a flat table, which finds a key at once. Listing its keys or entries turns it into an ordinary map, so do that when the counting is done.</li>
+<li>A <code>par for</code> starts in about 0.05 ms, so a loop with less work than that is quicker without. Do not change an <code>atomic</code> in every short pass, because the threads then wait for each other. Adding up 20 million small numbers took 2 s that way, 17 ms in one thread, and 3 ms when each part had a sum of its own (<a href="#104-data-parallelism-with-parallel-for-loops-simd-and-gpu">example</a>).</li>
+<li>A record is an object of its own with a count of who refers to it, and so is a choice with a payload. A choice that the program only builds, takes apart with <code>when</code>, returns and drops needs neither: a <code>Node(Tree, Tree)</code> then takes 8 bytes, and a whole tree is freed at once. It is an ordinary object as soon as the program puts one in a list, a record or a closure, sends or prints it, or lets two others hold it, and also if it holds text or lists itself. <code>IRIS_NO_COMPACT_CHOICES=1</code> makes every choice an ordinary object when the program is compiled. Use it to find out whether an error comes from this.</li>
+<li>Search a long text with one <code>regex_find_all</code> or <code>regex_replace_all</code>, not piece by piece: they divide it among several threads by themselves.</li>
+<li><code>input_bytes</code> of <code>std.buffer</code> is the quickest way to read a large input, and <code>output_bytes</code> to write one. <code>read_line</code> makes a text of every line.</li>
+</ul>
+<p>To let the processor work on several numbers at a time, write a short inner loop over small fixed arrays. The compiler turns this one into vector instructions, with the eight values side by side:</p>
+<figure class="snippet numbered  ">
+    <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-comment">/// The value of a polynomial at eight places, `step` apart, all at the same time.</span></span>
+<span class="line" data-line="2"><span class="tok-keyword">def</span> <span class="tok-func">at_eight</span>(numbers: &amp;<span class="tok-type">list</span>&lt;<span class="tok-type">f64</span>&gt;, first: <span class="tok-type">f64</span>, <span class="tok-keyword">step</span>: <span class="tok-type">f64</span>) <span class="tok-keyword">-&gt;</span> [<span class="tok-type">f64</span>; <span class="tok-number">8</span>] {</span>
+<span class="line" data-line="3">    <span class="tok-keyword">var</span> x = [<span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>]</span>
+<span class="line" data-line="4">    <span class="tok-keyword">var</span> value = [<span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">0.0</span>]</span>
+<span class="line" data-line="5">    <span class="tok-keyword">for</span> k <span class="tok-keyword">in</span> <span class="tok-number">0</span>..<span class="tok-number">8</span> { x[k] = first + <span class="tok-func">to_f64</span>(k) * <span class="tok-keyword">step</span> }</span>
+<span class="line" data-line="6">    <span class="tok-keyword">for</span> i <span class="tok-keyword">in</span> <span class="tok-number">0</span>..<span class="tok-func">len</span>(numbers) {</span>
+<span class="line" data-line="7">        <span class="tok-keyword">val</span> number = numbers[i]</span>
+<span class="line" data-line="8">        <span class="tok-keyword">for</span> k <span class="tok-keyword">in</span> <span class="tok-number">0</span>..<span class="tok-number">8</span> { value[k] = value[k] * x[k] + number }</span>
+<span class="line" data-line="9">    }</span>
+<span class="line" data-line="10">    <span class="tok-keyword">return</span> value</span>
+<span class="line" data-line="11">}</span>
+<span class="line" data-line="12"></span>
+<span class="line" data-line="13"><span class="tok-keyword">def</span> <span class="tok-func">main</span>() <span class="tok-keyword">-&gt;</span> <span class="tok-type">i64</span> {</span>
+<span class="line" data-line="14">    <span class="tok-keyword">val</span> found = <span class="tok-func">at_eight</span>(&amp;[<span class="tok-number">2.0</span>, <span class="tok-number">0.0</span>, <span class="tok-number">1.0</span>], <span class="tok-number">0.0</span>, <span class="tok-number">1.0</span>) <span class="tok-comment">// 2 x^2 + 1</span></span>
+<span class="line" data-line="15">    <span class="tok-func">assert</span>(found[<span class="tok-number">0</span>] == <span class="tok-number">1.0</span> &amp;&amp; found[<span class="tok-number">3</span>] == <span class="tok-number">19.0</span> &amp;&amp; found[<span class="tok-number">7</span>] == <span class="tok-number">99.0</span>)</span>
+<span class="line" data-line="16">    <span class="tok-func">println</span>(<span class="tok-string">&quot;polynomial: ok&quot;</span>)</span>
+<span class="line" data-line="17">    <span class="tok-keyword">return</span> <span class="tok-number">0</span></span>
+<span class="line" data-line="18">}</span></code></pre></figure>
+<p>Take a number out of a list before the inner loop, as here. Every index into a list is checked, and a check in the inner loop keeps it at one number at a time.</p>
+<h4 id="iris-next-to-c">IRIS Next to C</h4>
+<p><a href="../benchmarks/game/README.md"><code>benchmarks/game</code></a> has the ten programs of the Benchmarks Game at its own sizes, next to the unchanged C programs of that website. These are the times of the whole programs on a laptop with eight cores and Windows, on 28 December 2026:</p>
+<div class="table-wrap" tabindex="0"><table><thead>
+<tr>
+<th>Program</th>
+<th>What it does</th>
+<th style="text-align:right">IRIS</th>
+<th style="text-align:right">Fastest C program</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>fannkuchredux</code></td>
+<td>Flip the numbers of every permutation of 12</td>
+<td style="text-align:right">0.55 s</td>
+<td style="text-align:right">0.62 s</td>
+</tr>
+<tr>
+<td><code>nbody</code></td>
+<td>Move the sun and four planets, 50 million steps</td>
+<td style="text-align:right">1.17 s</td>
+<td style="text-align:right">1.30 s</td>
+</tr>
+<tr>
+<td><code>spectralnorm</code></td>
+<td>Largest singular value of a matrix, 5,500 rows</td>
+<td style="text-align:right">0.04 s</td>
+<td style="text-align:right">0.06 s</td>
+</tr>
+<tr>
+<td><code>mandelbrot</code></td>
+<td>Picture with 16,000 by 16,000 points</td>
+<td style="text-align:right">0.23 s</td>
+<td style="text-align:right">0.25 s</td>
+</tr>
+<tr>
+<td><code>fasta</code></td>
+<td>Write 250 MB of DNA</td>
+<td style="text-align:right">0.12 s</td>
+<td style="text-align:right">0.57 s</td>
+</tr>
+<tr>
+<td><code>knucleotide</code></td>
+<td>Count pieces in 250 MB of DNA</td>
+<td style="text-align:right">1.33 s</td>
+<td style="text-align:right">1.94 s</td>
+</tr>
+<tr>
+<td><code>revcomp</code></td>
+<td>Turn 1 GB of DNA around</td>
+<td style="text-align:right">0.39 s</td>
+<td style="text-align:right">0.51 s</td>
+</tr>
+<tr>
+<td><code>regexredux</code></td>
+<td>Search and replace in 50 MB of text</td>
+<td style="text-align:right">0.28 s</td>
+<td style="text-align:right">0.61 s</td>
+</tr>
+<tr>
+<td><code>pidigits</code></td>
+<td>10,000 digits of pi</td>
+<td style="text-align:right">0.33 s</td>
+<td style="text-align:right">0.44 s</td>
+</tr>
+<tr>
+<td><code>binarytrees</code></td>
+<td>Build and count trees up to depth 21</td>
+<td style="text-align:right">0.36 s</td>
+<td style="text-align:right">0.45 s</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>mandelbrot</code>, <code>nbody</code> and <code>fannkuchredux</code> are only about a tenth faster than C. Several programs win with an idea that the C programs could use, too. So the table says what IRIS programs can reach, not that IRIS is a faster language than C. It is not a result of the Benchmarks Game, which measures on another computer.</p>
+<p>In short programs without threads or vectors, IRIS is mostly close to C and Rust. Records that change all the time are the exception: they took four times as long as in C. <a href="../benchmarks/official/README.md"><code>benchmarks/official</code></a> shows such programs in IRIS, C, Rust, Go, JavaScript and Python. Run them on your own computer before you rely on a number.</p>
 <h3 id="184-formatting-diagnostics-json-output-and-bug-reports"><span class="section-number">18.4</span> Formatting, Diagnostics, JSON Output, and Bug Reports</h3>
 <p>Keep codebases uniform and CI automation clean using IRIS's built-in developer tools:</p>
 <ul>
@@ -3808,7 +4300,7 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <p><code>iris dap</code> speaks the standard Debug Adapter Protocol (<code>vscode-iris</code> configures it automatically) in two complementary modes:</p>
 <ol>
 <li><strong>Trace-based interpreter DAP (<code>&quot;native&quot;: false</code>, default)</strong>: records deterministic execution traces supporting line/conditional/hit-count/logpoint breakpoints, expression watches, variable/local inspection, named <code>test_*</code> launches, and <strong>time-travel debugging (<code>stepBack</code>, <code>reverseContinue</code>)</strong>.</li>
-<li><strong>Native DWARF DAP (<code>&quot;native&quot;: true</code> or <code>&quot;attach&quot;</code> with <code>processId</code>/<code>pid</code>/<code>target</code>)</strong>: compile with <strong><code>iris build -g main.iris</code></strong> to emit DWARF debug metadata mapping machine instructions to IRIS source lines (<code>-O0</code>) across scalars, <code>str</code>, <code>record</code> structs, <code>choice</code> enums, fixed arrays, <code>option</code>, <code>result</code>, tuples, lists, and maps across brought modules. <code>iris dap</code> relays sessions to GNU GDB (<code>gdb -i dap</code>, tested with GDB 17.1 on Windows), <code>lldb-dap</code>, or <code>IRIS_NATIVE_DAP</code>, exposing <code>supportsStepBack</code> automatically whenever the underlying native debugger provides reverse execution (e.g., <code>rr</code>).</li>
+<li><strong>Native DWARF DAP (<code>&quot;native&quot;: true</code> or <code>&quot;attach&quot;</code> with <code>processId</code>/<code>pid</code>/<code>target</code>)</strong>: compile with <strong><code>iris build -g main.iris</code></strong> to emit DWARF debug metadata mapping machine instructions to IRIS source lines (<code>-O0</code>) across scalars, <code>str</code>, <code>record</code> structs, <code>choice</code> enums, fixed arrays, <code>option</code>, <code>result</code>, tuples, lists, and maps across brought modules. <code>iris dap</code> relays sessions to GNU GDB (<code>gdb -i dap</code>, tested with GDB 17.1 on Windows), <code>lldb-dap</code>, or <code>IRIS_NATIVE_DAP</code>, and offers <code>stepBack</code> and <code>reverseContinue</code> for a program that it has launched under GDB: it runs the program again up to the line before. What the program did outside itself is then done twice, and only its first thread can go back. An attached process can step back only if the debugger itself can (e.g. <code>rr</code>).</li>
 </ol>
 <h4 id="common-mistakes-17">Common Mistakes</h4>
 <ul>
@@ -3880,13 +4372,40 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <li><strong>Vision &amp; lock-on state machine</strong>: computes adaptive running background delta + chromatic target salience across <code>8×6</code> regions, filters track centroids with an alpha-beta velocity estimator, projects lead reticles, and drives <code>TargetStatus</code> transitions (<code>Acquired</code> -&gt; <code>Tracking</code> -&gt; <code>Locked</code> -&gt; <code>Engaging</code> -&gt; <code>Neutralized</code>).</li>
 <li><strong>Tactical HUD composition</strong>: draws live tinted video (<code>RGB</code> / <code>NVG</code> / <code>FLIR</code> / <code>SLATE</code> via <code>draw_cmd_camera_frame</code>), spring-animated reticles, lock progress rings, telemetry sparklines, and interactive controls with strict <code>ui_frame_pool</code> pause/detach safety—achieving smooth ~38 ms/frame headless throughput and real-time interactive desktop frame rates when compiled with release <code>iris_ui_host</code>.</li>
 </ul>
-<h3 id="195-navigating-the-companion-examples-and-projects"><span class="section-number">19.5</span> Navigating the Companion Examples and Projects</h3>
+<h3 id="195-keeping-track-of-round-things-round-tracker"><span class="section-number">19.5</span> Keeping Track of Round Things: Round Tracker</h3>
+<p><code>projects/round_tracker</code> finds balls, coins and other round things in a camera picture and gives each one a number that it keeps. There is no trained model: the finder and the tracker are written out in IRIS, so you can read every step.</p>
+<figure class="snippet   plain">
+    <figcaption><svg class="icon i-shell" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 6 6-6 6m9 0h7"/></svg><span>Text</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1">projects/round_tracker/</span>
+<span class="line" data-line="2">├── detect.iris            # Edges vote for the middle of a circle; a fitted circle gets a score</span>
+<span class="line" data-line="3">├── track.iris             # One Kalman filter for each ball, and the memory of those that left</span>
+<span class="line" data-line="4">├── pilot.iris             # Which ball to follow, and why</span>
+<span class="line" data-line="5">├── camera.iris, scene.iris # Pictures from a camera, or from a drawn room</span>
+<span class="line" data-line="6">├── score.iris, bench.iris # Compares the result with where the balls really were</span>
+<span class="line" data-line="7">├── timing.iris            # Latency, processor and memory, with std.telemetry</span>
+<span class="line" data-line="8">└── app.iris, view.iris, main.iris</span></code></pre></figure>
+<p>Three ideas carry over to other programs:</p>
+<ol>
+<li><strong>Test against a world you control.</strong> The drawn room knows where every ball is, but the finder gets only the picture. So a test can count lost numbers and wrong boxes instead of judging by eye. In the 67-second demonstration all 26 balls that passed behind the pillar kept their number, and all 4 that left and came back got it back.</li>
+<li><strong>Expect before you look.</strong> The filter says where a ball should be next. Clear finds are matched to that place first; a doubtful one may continue a track but never starts one. That keeps a noisy picture from filling the screen with false boxes.</li>
+<li><strong>Measure in the program.</strong> The same meters that fill the graph in the window write the figures of <code>bench.iris</code>.</li>
+</ol>
+<p>A drawn picture is easier than a real one, and the tracker knows a ball again by colour and size only. The <a href="../projects/round_tracker/README.md">project's README</a> lists the figures with their limits.</p>
+<figure class="snippet   ">
+    <figcaption><svg class="icon i-shell" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 6 6-6 6m9 0h7"/></svg><span>Terminal</span>
+    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
+    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
+    <pre tabindex="0"><code><span class="line" data-line="1"><span class="tok-func">iris</span> run projects/round_tracker/main.<span class="tok-func">iris</span>                <span class="tok-comment"># the demonstration</span></span>
+<span class="line" data-line="2"><span class="tok-func">iris</span> run projects/round_tracker/main.<span class="tok-func">iris</span> <span class="tok-type">--</span> <span class="tok-type">--camera</span> <span class="tok-number">0</span>  <span class="tok-comment"># your camera; no picture is saved</span></span></code></pre></figure>
+<h3 id="196-navigating-the-companion-examples-and-projects"><span class="section-number">19.6</span> Navigating the Companion Examples and Projects</h3>
 <p>To continue exploring by domain after finishing this book, inspect the curated index files in the repository:</p>
 <ul>
 <li><strong><code>examples/README.md</code> (<code>examples/catalog.json</code>)</strong>: progressive standalone lessons (<code>01_basics/</code> through <code>10_integration/</code>, plus <code>embedded/</code>) verified automatically across native and interpreter backends (<code>tools/verify_learning.py</code>, <code>cargo test --test examples_showcase</code>).</li>
-<li><strong><code>projects/README.md</code></strong>: 30+ full multi-file applications spanning active inference (<code>gridworld_inference</code>), ROS 2 (<code>turtlesim_autopilot</code>, <code>lifecycle_sensor_fusion</code>, <code>evolving_turtle</code>), autonomous control (<code>quadrotor_autopilot</code>, <code>autonomous_deep_space_probe</code>), networking (<code>intrusion_detection_system</code>, <code>cyber_operations_center</code>), UI galleries (<code>ui_studio</code>, <code>ui_gallery</code>, <code>terra_pulse</code>, <code>ais_sentinel</code>), and embedded hardware controls (<code>uno_controls</code>).</li>
+<li><strong><code>projects/README.md</code></strong>: over 50 projects spanning active inference (<code>gridworld_inference</code>), ROS 2 (<code>turtlesim_autopilot</code>, <code>lifecycle_sensor_fusion</code>, <code>evolving_turtle</code>), autonomous control (<code>quadrotor_autopilot</code>, <code>autonomous_deep_space_probe</code>), networking (<code>intrusion_detection_system</code>, <code>cyber_operations_center</code>), UI galleries (<code>ui_studio</code>, <code>ui_gallery</code>, <code>terra_pulse</code>, <code>ais_sentinel</code>), and embedded hardware controls (<code>uno_controls</code>).</li>
 </ul>
-<h3 id="196-testing-a-mission-intelligence-layout"><span class="section-number">19.6</span> Testing a Mission Intelligence Layout</h3>
+<h3 id="197-testing-a-mission-intelligence-layout"><span class="section-number">19.7</span> Testing a Mission Intelligence Layout</h3>
 <p>Open <code>projects/mission_intelligence/main.iris</code> and find <code>test_pages_lay_out</code>. The test builds a screen at a known size and finds the orbit canvas by its key. This excerpt uses the project’s own <code>app_new</code> and <code>layout</code> helpers.</p>
 <figure class="snippet numbered  ">
     <figcaption><svg class="icon i-code" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span>IRIS</span>
@@ -3921,13 +4440,8 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <span class="line" data-line="2">break    continue bring    when     match    choice   for      in</span>
 <span class="line" data-line="3">async    await    const    type     trait    impl     pub      extern</span>
 <span class="line" data-line="4">with     dyn      resume   try      catch    raise    move     unsafe</span>
-<span class="line" data-line="5">defmacro true     false</span></code></pre></figure>
-<p><strong>Words reserved for future use:</strong></p>
-<figure class="snippet   plain">
-    <figcaption><svg class="icon i-shell" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 6 6-6 6m9 0h7"/></svg><span>Text</span>
-    <button type="button" data-wrap title="Wrap long lines" aria-label="Wrap long lines" aria-pressed="false"><svg class="icon i-wrap" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 11h13a4 4 0 0 1 0 8h-4m3-3-3 3 3 3M3 17h4"/></svg></button>
-    <button type="button" data-copy aria-label="Copy code"><svg class="icon i-copy" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 8h11v13H9z M15 5V3H4v12h2"/></svg><svg class="icon i-check" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6"/></svg><span>Copy</span></button></figcaption>
-    <pre tabindex="0"><code><span class="line" data-line="1">match  enum  struct  fn  let  mut  use  self  Self  super  crate  where  as  ref  box  macro</span></code></pre></figure>
+<span class="line" data-line="5">defmacro true     false    bool     str      tensor   usize</span></code></pre></figure>
+<p><code>match</code> is reserved but not used; write <code>when</code>.</p>
 <p><strong>Contextual keywords</strong> (valid as ordinary identifiers everywhere outside their dedicated syntactic position):</p>
 <ul>
 <li><code>record</code>, <code>model</code>, <code>mod</code> (when beginning an item declaration)</li>
@@ -3947,7 +4461,7 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
     <pre tabindex="0"><code><span class="line" data-line="1">module       ::= { top_level }</span>
 <span class="line" data-line="2">top_level    ::= function_def | record_def | enum_def | const_def</span>
 <span class="line" data-line="3">               | type_alias | trait_def | impl_def | bring_decl</span>
-<span class="line" data-line="4">               | extern_def | model_def | macro_def</span>
+<span class="line" data-line="4">               | extern_def | model_def | macro_def | effect_def | mod_def</span>
 <span class="line" data-line="5"></span>
 <span class="line" data-line="6">bring_decl   ::= [ &quot;pub&quot; ] &quot;bring&quot; ( IDENT { &quot;.&quot; IDENT } | STRING_LIT )</span>
 <span class="line" data-line="7">function_def ::= [ &quot;pub&quot; ] [ &quot;async&quot; | &quot;const&quot; ] &quot;def&quot; IDENT [ type_params ]</span>
@@ -3956,7 +4470,7 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <span class="line" data-line="10">params       ::= [ param { &quot;,&quot; param } ]</span>
 <span class="line" data-line="11">param        ::= IDENT &quot;:&quot; type [ &quot;=&quot; expr ]</span>
 <span class="line" data-line="12"></span>
-<span class="line" data-line="13">record_def   ::= [ &quot;pub&quot; ] &quot;record&quot; IDENT [ type_params ] &quot;{&quot; field_defs &quot;}&quot;</span>
+<span class="line" data-line="13">record_def   ::= [ &quot;pub&quot; ] [ &quot;copy&quot; ] &quot;record&quot; IDENT [ type_params ] &quot;{&quot; field_defs &quot;}&quot;</span>
 <span class="line" data-line="14">field_defs   ::= field_def { &quot;,&quot; field_def } [ &quot;,&quot; ]</span>
 <span class="line" data-line="15">field_def    ::= IDENT &quot;:&quot; type [ &quot;=&quot; expr ]</span>
 <span class="line" data-line="16"></span>
@@ -3971,24 +4485,28 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <span class="line" data-line="25">extern_def   ::= &quot;extern&quot; &quot;def&quot; IDENT &quot;(&quot; params &quot;)&quot; &quot;-&gt;&quot; type [ effect_clause ]</span>
 <span class="line" data-line="26">macro_def    ::= &quot;defmacro&quot; IDENT &quot;(&quot; [ idents ] &quot;)&quot; &quot;=&gt;&quot; expr</span>
 <span class="line" data-line="27"></span>
-<span class="line" data-line="28">model_def    ::= &quot;model&quot; IDENT &quot;{&quot; { model_item } &quot;}&quot;</span>
-<span class="line" data-line="29">model_item   ::= &quot;input&quot; IDENT &quot;:&quot; type</span>
-<span class="line" data-line="30">               | &quot;layer&quot; IDENT IDENT [ &quot;(&quot; layer_args &quot;)&quot; ]</span>
-<span class="line" data-line="31">               | &quot;output&quot; IDENT</span>
-<span class="line" data-line="32"></span>
-<span class="line" data-line="33">block        ::= &quot;{&quot; { stmt } [ expr ] &quot;}&quot;</span>
-<span class="line" data-line="34">stmt         ::= &quot;val&quot; ( IDENT [ &quot;:&quot; type ] | &quot;(&quot; IDENT { &quot;,&quot; IDENT } &quot;)&quot; ) &quot;=&quot; expr [ &quot;;&quot; ]</span>
-<span class="line" data-line="35">               | &quot;var&quot; IDENT [ &quot;:&quot; type ] &quot;=&quot; expr [ &quot;;&quot; ]</span>
-<span class="line" data-line="36">               | expr ( &quot;=&quot; | &quot;+=&quot; | &quot;-=&quot; | &quot;*=&quot; | &quot;/=&quot; ) expr [ &quot;;&quot; ]</span>
-<span class="line" data-line="37">               | &quot;while&quot; expr block [ &quot;;&quot; ]</span>
-<span class="line" data-line="38">               | &quot;loop&quot; block [ &quot;;&quot; ]</span>
-<span class="line" data-line="39">               | &quot;for&quot; IDENT &quot;in&quot; expr [ &quot;..&quot; expr [ &quot;by&quot; expr ] ] block [ &quot;;&quot; ]</span>
-<span class="line" data-line="40">               | &quot;par&quot; &quot;for&quot; IDENT &quot;in&quot; expr &quot;..&quot; expr block [ &quot;;&quot; ]</span>
-<span class="line" data-line="41">               | &quot;spawn&quot; [ &quot;(&quot; expr &quot;)&quot; ] block [ &quot;;&quot; ]</span>
-<span class="line" data-line="42">               | &quot;return&quot; [ expr ] [ &quot;;&quot; ]</span>
-<span class="line" data-line="43">               | &quot;break&quot; [ &quot;;&quot; ]</span>
-<span class="line" data-line="44">               | &quot;continue&quot; [ &quot;;&quot; ]</span>
-<span class="line" data-line="45">               | expr [ &quot;;&quot; ]</span></code></pre></figure>
+<span class="line" data-line="28">effect_def   ::= &quot;effect&quot; IDENT &quot;{&quot; { &quot;def&quot; IDENT &quot;(&quot; params &quot;)&quot; &quot;-&gt;&quot; type } &quot;}&quot;</span>
+<span class="line" data-line="29">mod_def      ::= &quot;mod&quot; IDENT &quot;{&quot; { top_level } &quot;}&quot;</span>
+<span class="line" data-line="30"></span>
+<span class="line" data-line="31">model_def    ::= &quot;model&quot; IDENT &quot;{&quot; { model_item } &quot;}&quot;</span>
+<span class="line" data-line="32">model_item   ::= &quot;input&quot; IDENT &quot;:&quot; type</span>
+<span class="line" data-line="33">               | &quot;layer&quot; IDENT IDENT [ &quot;(&quot; layer_args &quot;)&quot; ]</span>
+<span class="line" data-line="34">               | &quot;output&quot; IDENT</span>
+<span class="line" data-line="35"></span>
+<span class="line" data-line="36">block        ::= &quot;{&quot; { stmt } [ expr ] &quot;}&quot;</span>
+<span class="line" data-line="37">stmt         ::= &quot;val&quot; ( IDENT [ &quot;:&quot; type ] | &quot;(&quot; IDENT { &quot;,&quot; IDENT } &quot;)&quot; ) &quot;=&quot; expr [ &quot;;&quot; ]</span>
+<span class="line" data-line="38">               | &quot;var&quot; IDENT [ &quot;:&quot; type ] &quot;=&quot; expr [ &quot;;&quot; ]</span>
+<span class="line" data-line="39">               | expr ( &quot;=&quot; | &quot;+=&quot; | &quot;-=&quot; | &quot;*=&quot; | &quot;/=&quot; | &quot;%=&quot; ) expr [ &quot;;&quot; ]</span>
+<span class="line" data-line="40">               | &quot;while&quot; expr block [ &quot;;&quot; ]</span>
+<span class="line" data-line="41">               | &quot;loop&quot; block [ &quot;;&quot; ]</span>
+<span class="line" data-line="42">               | &quot;for&quot; IDENT &quot;in&quot; expr [ &quot;..&quot; expr [ &quot;by&quot; expr ] ] block [ &quot;;&quot; ]</span>
+<span class="line" data-line="43">               | &quot;par&quot; &quot;for&quot; IDENT &quot;in&quot; expr &quot;..&quot; expr block [ &quot;;&quot; ]</span>
+<span class="line" data-line="44">               | &quot;spawn&quot; [ &quot;(&quot; expr &quot;)&quot; ] block [ &quot;;&quot; ]</span>
+<span class="line" data-line="45">               | &quot;return&quot; [ expr ] [ &quot;;&quot; ]</span>
+<span class="line" data-line="46">               | &quot;break&quot; [ IDENT ] [ &quot;;&quot; ]</span>
+<span class="line" data-line="47">               | &quot;continue&quot; [ IDENT ] [ &quot;;&quot; ]</span>
+<span class="line" data-line="48">               | expr [ &quot;;&quot; ]</span></code></pre></figure>
+<p>The <code>;</code> may be left out at the end of a line, before a <code>}</code>, and after a loop, <code>if</code> or <code>when</code> that is a statement of its own. Between two other statements on one line it is required.</p>
 
     <footer><a href="#chapter-19-architecture-walkthroughs-of-real-iris-applications" class="left"><svg class="icon i-left" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m7-7-7 7 7 7"/></svg><span><small>Previous</small>Architecture Walkthroughs of Real IRIS Applications</span></a><a href="#appendix-b-built-in-functions-and-standard-library-map" class="right"><svg class="icon i-right" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-7-7 7 7-7 7"/></svg><span><small>Next</small>Built-in Functions and Standard Library Map</span></a></footer>
   </article><article id="appendix-b-built-in-functions-and-standard-library-map" class="" data-title="Built-in Functions and Standard Library Map">
@@ -3999,17 +4517,18 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 </svg></div>
     <h3 id="global-built-in-functions-no-import-required">Global Built-in Functions (No Import Required)</h3>
 <ul>
-<li><strong>Core I/O &amp; Assertions</strong>: <code>print</code>, <code>println</code>, <code>read_line</code>, <code>read_i64</code>, <code>read_f64</code>, <code>assert</code>, <code>panic</code>, <code>type_of</code>, <code>args</code></li>
+<li><strong>Core I/O &amp; Assertions</strong>: <code>print</code>, <code>println</code>, <code>eprintln</code> (to standard error), <code>read_line</code>, <code>read_i64</code>, <code>read_f64</code>, <code>assert</code>, <code>panic</code>, <code>type_of</code>, <code>args</code></li>
 <li><strong>Conversions</strong>: <code>to_str</code>, <code>to_f64</code>, <code>format</code>, <code>parse_i64</code>, <code>parse_f64</code></li>
 <li><strong>Math &amp; Checked/Wrapping Ops</strong>: <code>sin</code>, <code>cos</code>, <code>tan</code>, <code>exp</code>, <code>log</code>, <code>log2</code>, <code>sqrt</code>, <code>abs</code>, <code>floor</code>, <code>ceil</code>, <code>round</code>, <code>sign</code>, <code>pow</code>, <code>min</code>, <code>max</code>, <code>clamp</code>, <code>math_pi</code>, <code>math_e</code>, <code>math_inf</code>, <code>is_nan</code>, <code>is_inf</code>, <code>wrapping_add</code>, <code>wrapping_sub</code>, <code>wrapping_mul</code></li>
 <li><strong>Bitwise</strong>: <code>band</code>, <code>bor</code>, <code>bxor</code>, <code>shl</code>, <code>shr</code>, <code>bitnot</code></li>
 <li><strong>Strings &amp; Regex</strong>: <code>len</code>, <code>concat</code>, <code>contains</code>, <code>starts_with</code>, <code>ends_with</code>, <code>to_upper</code>, <code>to_lower</code>, <code>trim</code>, <code>repeat</code>, <code>split</code>, <code>join</code>, <code>find</code>, <code>slice</code>, <code>str_index</code>, <code>str_replace</code>, <code>str_reverse</code>, <code>char_at</code>, <code>str_pad_left</code>, <code>str_pad_right</code>, <code>str_chars</code>, <code>str_bytes</code>, <code>str_count</code>, <code>regex_match</code>, <code>regex_find_all</code>, <code>regex_replace_all</code></li>
-<li><strong>Collections</strong>: <code>list</code>, <code>list_get</code>, <code>list_set</code>, <code>list_len</code>, <code>list_push</code>, <code>list_pop</code>, <code>list_map</code>, <code>list_filter</code>, <code>list_reduce</code>, <code>list_any</code>, <code>list_all</code>, <code>list_zip</code>, <code>list_enumerate</code>, <code>list_flatten</code>, <code>list_unique</code>, <code>list_reverse</code>, <code>list_sorted</code>, <code>list_sum</code>, <code>list_min</code>, <code>list_max</code>, <code>map</code>, <code>map_get</code>, <code>map_set</code>, <code>map_contains</code>, <code>map_remove</code>, <code>map_keys</code>, <code>map_values</code>, <code>map_len</code>, <code>cell</code>, <code>cell_get</code>, <code>cell_set</code></li>
-<li><strong>Option / Result / Autodiff / Time</strong>: <code>some</code>, <code>none</code>, <code>is_some</code>, <code>unwrap</code>, <code>ok</code>, <code>err</code>, <code>is_ok</code>, <code>is_err</code>, <code>tape</code>, <code>backward</code>, <code>grad</code>, <code>sparsify</code>, <code>densify</code>, <code>time_now_ms</code>, <code>sleep_ms</code></li>
+<li><strong>Collections</strong>: <code>list</code>, <code>list_get</code>, <code>list_set</code>, <code>list_len</code>, <code>list_push</code>, <code>list_pop</code>, <code>list_map</code>, <code>list_filter</code>, <code>list_reduce</code>, <code>list_any</code>, <code>list_all</code>, <code>list_zip</code>, <code>list_enumerate</code>, <code>list_flatten</code>, <code>list_unique</code>, <code>list_reverse</code>, <code>list_sort</code>, <code>list_sorted</code>, <code>list_sum</code>, <code>list_min</code>, <code>list_max</code>, <code>map</code>, <code>map_get</code>, <code>map_set</code>, <code>map_contains</code>, <code>map_remove</code>, <code>map_keys</code>, <code>sorted_keys</code>, <code>map_values</code>, <code>map_entries</code>, <code>map_len</code>, <code>cell</code>, <code>cell_get</code>, <code>cell_set</code></li>
+<li><strong>Option / Result / Autodiff / Time</strong>: <code>some</code>, <code>none</code>, <code>is_some</code>, <code>unwrap</code>, <code>ok</code>, <code>err</code>, <code>is_ok</code>, <code>is_err</code>, <code>tape</code>, <code>backward</code>, <code>grad</code>, <code>sparsify</code>, <code>densify</code>, <code>time_now_ms</code>, <code>clock_us</code>, <code>sleep_ms</code></li>
 <li><strong>Concurrency &amp; Atomics</strong>: <code>channel</code>, <code>send</code>, <code>recv</code>, <code>spawn</code>, <code>chan_try_recv</code>, <code>chan_len</code>, <code>select</code>, <code>timeout</code>, <code>thread_count</code>, <code>atomic</code>, <code>atomic_load</code>, <code>atomic_store</code>, <code>atomic_add</code>, <code>mutex_new</code>, <code>mutex_lock</code>, <code>mutex_unlock</code></li>
+<li><strong>Foreign Functions</strong>: <code>ffi_open</code>, <code>ffi_has</code>, <code>ffi_call_i64</code>, <code>ffi_call_f64</code>, <code>ffi_call_str</code>, <code>ffi_call_cell</code>, <code>ffi_close</code>; <code>std.ffi</code> wraps them with checks</li>
 </ul>
 <h3 id="embedded-standard-library-bring-stdmodule">Embedded Standard Library (<code>bring std.&lt;module&gt;</code>)</h3>
-<p>IRIS ships <strong>58 embedded <code>.iris</code> modules</strong> (<strong>59</strong> import names in <code>STDLIB_MODULE_NAMES</code>, where <code>std.tensorx</code> aliases <code>std.tensor</code>). See <a href="stdlib-reference.md">Standard Library Reference</a> for every function signature.</p>
+<p>IRIS ships <strong>67 embedded <code>.iris</code> modules</strong> (<strong>68</strong> import names in <code>STDLIB_MODULE_NAMES</code>, where <code>std.tensorx</code> aliases <code>std.tensor</code>). See <a href="stdlib-reference.md">Standard Library Reference</a> for every function signature.</p>
 <div class="table-wrap" tabindex="0"><table><thead>
 <tr>
 <th>Domain</th>
@@ -4019,7 +4538,7 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 <tbody>
 <tr>
 <td><strong>Desktop Native UI &amp; Media</strong></td>
-<td><code>ui</code>, <code>ui_theme</code>, <code>ui_protocol</code>, <code>ui_layout</code>, <code>ui_motion</code>, <code>ui_icons</code>, <code>ui_widgets</code></td>
+<td><code>ui</code>, <code>ui_theme</code>, <code>ui_protocol</code>, <code>ui_layout</code>, <code>ui_motion</code>, <code>ui_icons</code>, <code>ui_widgets</code>, <code>ui_text</code>, <code>ui_views</code>, <code>ui_pickers</code>, <code>ui_document</code>, <code>ui_designer</code>, <code>ui_studio</code></td>
 </tr>
 <tr>
 <td><strong>AI, ML, AD &amp; Autonomy</strong></td>
@@ -4031,7 +4550,7 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 </tr>
 <tr>
 <td><strong>Collections, Strings &amp; Core</strong></td>
-<td><code>bitset</code>, <code>buffer</code>, <code>collections</code>, <code>container</code>, <code>deque</code>, <code>fmt</code>, <code>heap</code>, <code>iter</code>, <code>log</code>, <code>math</code>, <code>queue</code>, <code>set</code>, <code>string</code>, <code>testing</code>, <code>time</code>, <code>unicode</code></td>
+<td><code>bigint</code>, <code>bitset</code>, <code>buffer</code>, <code>collections</code>, <code>container</code>, <code>deque</code>, <code>fmt</code>, <code>heap</code>, <code>iter</code>, <code>log</code>, <code>math</code>, <code>queue</code>, <code>set</code>, <code>string</code>, <code>telemetry</code>, <code>testing</code>, <code>time</code>, <code>unicode</code></td>
 </tr>
 <tr>
 <td><strong>Systems, Networking &amp; Hardware</strong></td>
@@ -4039,7 +4558,7 @@ Live <code>rclcpp</code> topics, services, actions, parameters, lifecycle nodes,
 </tr>
 <tr>
 <td><strong>Safety, Evolution &amp; Reflection</strong></td>
-<td><code>meta</code>, <code>reflect</code>, <code>speculation</code></td>
+<td><code>evolve</code>, <code>meta</code>, <code>reflect</code>, <code>speculation</code></td>
 </tr>
 </tbody>
 </table></div>
@@ -4135,13 +4654,13 @@ default: <code>2 * x ?? 3 + 1</code> is <code>2 * (x ?? (3 + 1))</code>.</p>
   <circle cx="116" cy="66" r="16" fill="#ffb834"/>
   <circle cx="174" cy="10" r="5" fill="#ffb834"/>
 </svg></div>
-    <p>The unified <code>iris</code> binary organizes <strong>31 subcommands</strong>, <strong>16 <code>--emit</code> modes</strong>, and global compiler/execution controls:</p>
-<h3 id="subcommands-31">Subcommands (31)</h3>
+    <p>The unified <code>iris</code> binary organizes <strong>32 subcommands</strong>, <strong>16 <code>--emit</code> modes</strong>, and global compiler/execution controls:</p>
+<h3 id="subcommands-32">Subcommands (32)</h3>
 <ul>
 <li><strong>Build &amp; Packaging</strong>: <code>build</code>, <code>bundle</code>, <code>run</code>, <code>embedded</code>, <code>new</code>, <code>pkg</code>, <code>install</code>, <code>bindgen</code></li>
 <li><strong>Evolution &amp; Services</strong>: <code>evolve</code>, <code>evolve-unrestricted</code>, <code>evolve-search</code>, <code>evolve-live</code>, <code>evolve-serve</code>, <code>service-daemon</code>, <code>meta</code></li>
 <li><strong>Development, Quality &amp; Debugging</strong>: <code>check</code>, <code>test</code>, <code>watch</code>, <code>fmt</code>, <code>docs</code>, <code>bench</code>, <code>profile</code>, <code>explain</code>, <code>doctor</code>, <code>bug-report</code></li>
-<li><strong>Interactive &amp; Toolchain</strong>: <code>repl</code>, <code>lsp</code>, <code>dap</code>, <code>setup</code>, <code>upgrade</code>, <code>help</code></li>
+<li><strong>Interactive &amp; Toolchain</strong>: <code>repl</code>, <code>lsp</code>, <code>dap</code>, <code>setup</code>, <code>upgrade</code>, <code>completions</code>, <code>help</code></li>
 </ul>
 <h3 id="emit-kinds---emit-emit">Emit Kinds (<code>--emit &lt;EMIT&gt;</code>)</h3>
 <div class="table-wrap" tabindex="0"><table><thead>
@@ -4206,7 +4725,7 @@ default: <code>2 * x ?? 3 + 1</code> is <code>2 * (x ?? (3 + 1))</code>.</p>
 </tbody>
 </table></div>
 <h3 id="key-global--build-options">Key Global &amp; Build Options</h3>
-<p><code>--output &lt;FILE&gt;</code> (<code>-o</code>), <code>--error-format human|json</code>, <code>--target &lt;TRIPLE&gt;</code>, <code>--dump-ir-after &lt;PASS&gt;</code>, <code>--max-steps &lt;N&gt;</code>, <code>--max-depth &lt;N&gt;</code>, <code>--no-cache</code>, <code>--sandbox</code>, <code>--strict-effects</code>, <code>--simd</code>, <code>--pgo-generate</code>, <code>--pgo-use &lt;FILE&gt;</code>, <code>--weights &lt;FILE&gt;</code>, <code>--gpu cuda</code>, <code>--debug</code> (<code>-g</code>), <code>--define NAME[=VALUE]</code> (<code>-D</code>), <code>iris build --gui</code>, and <code>iris bundle --format auto|dir|zip|inno|app|appimage --release --install --uninstall</code>.</p>
+<p><code>--output &lt;FILE&gt;</code> (<code>-o</code>), <code>--error-format human|json</code>, <code>--target &lt;TRIPLE&gt;</code>, <code>--dump-ir-after &lt;PASS&gt;</code>, <code>--max-steps &lt;N&gt;</code>, <code>--max-depth &lt;N&gt;</code>, <code>--no-cache</code>, <code>--sandbox</code>, <code>--strict-effects</code>, <code>--strict-ownership</code> (on by default), <code>--simd</code>, <code>--pgo-generate</code>, <code>--pgo-use &lt;FILE&gt;</code>, <code>--weights &lt;FILE&gt;</code>, <code>--gpu cuda</code>, <code>--debug</code> (<code>-g</code>), <code>--define NAME[=VALUE]</code> (<code>-D</code>), <code>iris build --gui</code>, and <code>iris bundle --format auto|dir|zip|inno|app|appimage --release --install --uninstall</code>.</p>
 
     <footer><a href="#appendix-c-type-system-and-operator-precedence-reference" class="left"><svg class="icon i-left" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4m7-7-7 7 7 7"/></svg><span><small>Previous</small>Type System and Operator Precedence Reference</span></a><a href="#appendix-e-compiler-diagnostic-and-warning-reference" class="right"><svg class="icon i-right" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16m-7-7 7 7-7 7"/></svg><span><small>Next</small>Compiler Diagnostic and Warning Reference</span></a></footer>
   </article><article id="appendix-e-compiler-diagnostic-and-warning-reference" class="" data-title="Compiler Diagnostic and Warning Reference">
@@ -4236,8 +4755,8 @@ default: <code>2 * x ?? 3 + 1</code> is <code>2 * (x ?? (3 + 1))</code>.</p>
 </tr>
 <tr>
 <td><strong>IR Passes &amp; Borrow Safety</strong></td>
-<td><code>E0200</code>–<code>E0210</code>, <code>E0382</code></td>
-<td><code>E0200</code> Use Before Definition, <code>E0201</code> Multiple Definition, <code>E0202</code> Pass Type Error, <code>E0203</code> Missing Terminator, <code>E0204</code> Shape Mismatch, <code>E0205</code> Unresolved Type, <code>E0206</code> Const Eval Error, <code>E0207</code> Type Annotation Needed, <code>E0208</code> Branch Type Mismatch, <code>E0209</code> Wrong Return Type, <code>E0210</code> Non-exhaustive <code>when</code>, <code>E0382</code> Use After Move</td>
+<td><code>E0200</code>–<code>E0210</code>, <code>E0277</code>, <code>E0373</code>, <code>E0382</code></td>
+<td><code>E0200</code> Use Before Definition, <code>E0201</code> Multiple Definition, <code>E0202</code> Pass Type Error, <code>E0203</code> Missing Terminator, <code>E0204</code> Shape Mismatch, <code>E0205</code> Unresolved Type, <code>E0206</code> Const Eval Error, <code>E0207</code> Type Annotation Needed, <code>E0208</code> Branch Type Mismatch, <code>E0209</code> Wrong Return Type, <code>E0210</code> Non-exhaustive <code>when</code>, <code>E0277</code> Automatic Clone Unavailable, <code>E0373</code> Borrow Escapes Into a Spawned Worker, <code>E0382</code> Use After Move</td>
 </tr>
 <tr>
 <td><strong>Codegen &amp; Effects</strong></td>
@@ -4258,7 +4777,7 @@ default: <code>2 * x ?? 3 + 1</code> is <code>2 * (x ?? (3 + 1))</code>.</p>
 </table></div>
 <p>The compiler and LSP (<code>find_source_warnings</code>) also flag unused variables, parameters, private unused functions, unreachable code, unsafe blocks, and loop conditions whose variables never mutate in-body.</p>
 <p><strong>Edition</strong>: IRIS <code>1.1.0-rc6</code>
-<strong>Toolchain</strong>: Tested on Windows (LLVM 23.1.1 + MinGW UCRT64 <code>ld.lld</code>), Linux (<code>x86_64</code>), and macOS (<code>aarch64</code>)
+<strong>Toolchain</strong>: LLVM 23.1.1. The examples and the test suite of this edition were run on Windows x64 (MinGW UCRT64, <code>ld.lld</code>); Linux (<code>x86_64</code>) and macOS (<code>aarch64</code>) were tested with earlier versions
 <strong>License</strong>: Apache License 2.0 — see <a href="../LICENSE">LICENSE</a>
 <strong>Source</strong>: <a href="https://github.com/Eclipse-Softworks/IRIS">github.com/Eclipse-Softworks/IRIS</a></p>
 

@@ -720,7 +720,7 @@ def main() -> int:
     clang_bin = find_tool("clang", r"C:\llvm-23.1.1\bin\clang.exe")
     objdump_bin = find_tool("llvm-objdump", r"C:\llvm-23.1.1\bin\llvm-objdump.exe")
     mca_bin = find_tool("llvm-mca", r"C:\llvm-23.1.1\bin\llvm-mca.exe")
-    iris_bin = find_iris(args.iris_bin)
+    iris_bin = find_iris(os.path.abspath(args.iris_bin) if args.iris_bin else None)
     runtime_c = REPO_ROOT / "src" / "runtime" / "iris_runtime.c"
     priority_set = {"sieve", "quicksort", "fib", "fannkuch_redux", "collatz", "matmul", "spectral_norm"}
 
