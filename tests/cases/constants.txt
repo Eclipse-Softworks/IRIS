@@ -1,0 +1,266 @@
+Constants that are made when the program runs: lists, maps, and records that hold them. Each function makes the ones it reads.
+
+=== lists, maps, nested lists and records that hold a list
+--- main.iris
+record Cfg { xs: list<i64>, n: i64 }
+const BASE: list<i64> = [1, 2, 3]
+const MAPPED: map<str, i64> = { "x": 5, "y": 6 }
+const NESTED: list<list<i64>> = [[1, 2], [3], []]
+const CFG: Cfg = Cfg { xs: [4, 5], n: 9 }
+const OPT: option<list<i64>> = some([1, 2])
+const UNUSED: list<str> = ["never"]
+def none_of_them(n: i64) -> i64 { n + 1 }
+def main() -> i64 {
+    println(none_of_them(len(BASE)))
+    println(map_get(MAPPED, "x") ?? 0)
+    println(NESTED)
+    println(CFG.xs[1] + CFG.n)
+    println(OPT)
+    0
+}
+--- prints
+4
+5
+[[1, 2], [3], []]
+14
+some([1, 2])
+
+=== a constant made from others, and by functions that read others
+--- main.iris
+const TOTAL: i64 = len(BASE) + EARLY
+const BASE: list<i64> = [1, 2, 3]
+const EARLY: i64 = 40
+const CALLED: list<i64> = [seven(), more()]
+const OTHER: list<i64> = [1, 1, 1, 1]
+def seven() -> i64 { 7 }
+def more() -> i64 { len(OTHER) + 1 }
+def main() -> i64 {
+    println(TOTAL)
+    println(CALLED)
+    0
+}
+--- prints
+43
+[7, 5]
+
+=== a constant made by a function with the name of a built-in
+--- ha.iris
+pub def abs(x: i64) -> i64 { return x * 100 }
+--- main.iris
+bring "ha.iris"
+const K: i64 = abs(-3)
+def main() -> i64 { println(K); 0 }
+--- prints
+-300
+
+=== a variable with the name of a constant
+--- main.iris
+const ITEMS: list<i64> = [1, 2, 3]
+def of_parameter(ITEMS: i64) -> i64 { ITEMS * 2 }
+def of_variable() -> i64 { val ITEMS = 5; ITEMS + 1 }
+def both() -> i64 { val n = len(ITEMS); val ITEMS = 5; n * 10 + ITEMS }
+def in_a_block() -> i64 { val n = { val ITEMS = 7; ITEMS }; n * 10 + len(ITEMS) }
+def main() -> i64 {
+    println(of_parameter(4))
+    println(of_variable())
+    println(both())
+    println(in_a_block())
+    0
+}
+--- prints
+8
+6
+35
+73
+
+=== each call has a constant of its own
+--- main.iris
+const START: list<i64> = [1, 2, 3]
+def grown() -> i64 { push(START, 4); len(START) }
+def main() -> i64 {
+    println(grown())
+    println(grown())
+    println(len(START))
+    0
+}
+--- prints
+4
+4
+3
+
+=== default values of parameters and fields
+--- main.iris
+const BASE: list<i64> = [1, 2, 3]
+record Cfg { xs: list<i64> = BASE, n: i64 = 2 }
+def total(xs: list<i64> = BASE) -> i64 { var t = 0; for x in xs { t = t + x }; t }
+def twice(n: i64 = total()) -> i64 { n * 2 }
+def main() -> i64 {
+    println(total())
+    println(total([5]))
+    println(twice())
+    val c = Cfg { n: 1 }
+    println(len(c.xs) + c.n)
+    0
+}
+--- prints
+6
+5
+12
+4
+
+=== constants of a brought file
+--- shapes.iris
+pub const TABLE: list<i64> = [10, 20, 30]
+pub const NAMES: map<str, i64> = { "a": 1, "b": 2 }
+pub const TWICE: list<i64> = list_map(TABLE, |x: i64| x * 2)
+const HIDDEN: list<i64> = [7, 7]
+pub def hidden_len() -> i64 { len(HIDDEN) }
+pub def with_default(n: i64, xs: list<i64> = HIDDEN) -> i64 { n + len(xs) }
+pub def primes_below(n: i64) -> i64 {
+    val primes: list<i64> = [2, 3, 5]
+    var c = 0
+    for p in primes { if p < n { c = c + 1 } }
+    c
+}
+--- main.iris
+bring "shapes.iris"
+const primes: list<i64> = [99]
+def main() -> i64 {
+    println(TABLE)
+    println(shapes.TABLE[1])
+    println(map_get(shapes.NAMES, "b") ?? 0)
+    println(shapes.TWICE)
+    println(hidden_len())
+    println(with_default(1))
+    println(primes_below(4))
+    println(primes)
+    0
+}
+--- prints
+[10, 20, 30]
+20
+2
+[20, 40, 60]
+2
+3
+2
+[99]
+
+=== generic functions, methods and patterns
+--- main.iris
+const BASE: list<i64> = [1, 2, 3]
+const LIMIT: i64 = 4
+record Box { n: i64 }
+trait Sized { def size(self: Self) -> i64 }
+impl Sized for Box { def size(self: Self) -> i64 { self.n + len(BASE) } }
+def any[T](x: T) -> i64 { val y = x; len(BASE) }
+def named(n: i64) -> str {
+    when n { LIMIT => "limit", _ if len(BASE) == n => "length", _ => "other" }
+}
+def main() -> i64 {
+    println(any("a") + any(1))
+    println(Box { n: 10 }.size())
+    println(named(4) + " " + named(3) + " " + named(9))
+    0
+}
+--- prints
+6
+13
+limit length other
+
+=== closures, spawn and par for
+--- main.iris
+const BASE: list<i64> = [1, 2, 3]
+const NESTED: list<list<i64>> = [[1], [2], [3], [4]]
+const ADD: |i64| -> i64 = |x: i64| x + len(BASE)
+def main() -> i64 {
+    println(ADD(1))
+    val outer = |x: i64| { val inner = |y: i64| y + BASE[0]; inner(x) }
+    println(outer(5))
+    val ch = channel()
+    spawn { send(ch, len(BASE) + BASE[2]) }
+    println(recv(ch))
+    val hits = atomic_new(0)
+    par for i in 0..8 { atomic_add(hits, BASE[i % 3] + len(NESTED)) }
+    println(atomic_load(hits))
+    0
+}
+--- prints
+4
+6
+6
+47
+
+=== async functions
+--- main.iris
+const TENS: list<i64> = [10, 20]
+async def one(k: i64) -> i64 { TENS[k] }
+async def both() -> i64 { val a = await one(0); val b = await one(1); a + b + len(TENS) }
+def main() -> i64 {
+    println(await both())
+    0
+}
+--- prints
+32
+
+=== the arms of a handler, and a static_assert after them
+--- main.iris
+const N: i64 = 3
+const PAIR: list<i64> = [1, 2]
+extern def ask(x: i64) -> i64
+def pair_len(xs: list<i64> = PAIR) -> i64 { len(xs) }
+def by_default(a: i64, b: i64) -> i64 {
+    val got = handle { ask(4) + a } with { ask(x) => x + pair_len() }
+    static_assert(N == 3)
+    got + b
+}
+def by_name(a: i64) -> i64 { handle { ask(a) } with { ask(x) => x + len(PAIR) } }
+def main() -> i64 {
+    println(by_default(1, 2))
+    println(by_name(3))
+    0
+}
+--- prints
+9
+5
+
+=== static_assert about a list, and a variable that hides it
+--- main.iris
+const TABLE: list<i64> = [1, 2]
+def checked(n: i64) -> i64 { static_assert(len(TABLE) == 2); n + 1 }
+def hidden(TABLE: i64) -> i64 { static_assert(TABLE == 2); TABLE }
+def main() -> i64 { println(checked(1) + hidden(2)); 0 }
+--- refused
+E0130 at 3:47: the condition of `static_assert` must be known when the program compiles
+
+=== mistakes in constants that nothing uses
+--- main.iris
+const GOOD: list<i64> = [1, 2]
+const BAD = [1, 2].nosuch()
+const COUNT: list<i64> = list_get([1], 2, 3)
+const NAME: list<i64> = nowhere
+def main() -> i64 { println(len(GOOD)); 0 }
+--- refused
+E0117 at 2:20: `[i64; 2]` has no method `nosuch`
+E0109 at 3:26: `list_get` takes 2 arguments but 3 were given
+E0100 at 4:25: cannot find `nowhere` in this scope
+
+=== a mistake in a constant that a brought file does not use
+--- shapes.iris
+pub const BAD = [1, 2].nosuch()
+pub def one() -> i64 { 1 }
+--- main.iris
+bring "shapes.iris"
+def main() -> i64 { println(one()); 0 }
+--- refused
+E0117 at 1:24: `[i64; 2]` has no method `nosuch`
+
+=== a mistake in a constant that several functions use is told once
+--- main.iris
+const BAD = [1, 2].nosuch()
+const WORSE: i64 = len(BAD)
+def a() -> i64 { len(BAD) }
+def b() -> i64 { WORSE }
+def main() -> i64 { println(a() + b()); 0 }
+--- refused
+E0117 at 1:20: `[i64; 2]` has no method `nosuch`
