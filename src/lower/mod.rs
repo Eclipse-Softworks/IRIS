@@ -674,6 +674,7 @@ fn thir_effect_free(e: &crate::thir::ThirExpr) -> bool {
         K::BinOp { lhs, rhs, .. } => thir_effect_free(lhs) && thir_effect_free(rhs),
         K::UnaryOp { expr, .. } | K::Cast { expr, .. } => thir_effect_free(expr),
         K::Field { base, .. } | K::TupleIndex { base, .. } => thir_effect_free(base),
+        K::Deref(inner) => thir_effect_free(inner),
         K::Index { base, indices } => {
             thir_effect_free(base) && indices.iter().all(thir_effect_free)
         }
@@ -699,6 +700,7 @@ fn ast_effect_free(e: &AstExpr) -> bool {
         AstExpr::FieldAccess { base, .. } | AstExpr::TupleIndex { base, .. } => {
             ast_effect_free(base)
         }
+        AstExpr::Deref { expr, .. } => ast_effect_free(expr),
         AstExpr::Index { base, indices, .. } => {
             ast_effect_free(base) && indices.iter().all(ast_effect_free)
         }
@@ -3815,6 +3817,8 @@ impl<'m> Lowerer<'m> {
                     pure &= indices.iter().all(thir_effect_free);
                     cur = base;
                 }
+                // `(*p).f`, a part of what `p` refers to.
+                crate::thir::ThirExprKind::Deref(inner) if projected => cur = inner,
                 _ => break,
             }
             projected = true;
@@ -3843,6 +3847,7 @@ impl<'m> Lowerer<'m> {
                     pure &= indices.iter().all(ast_effect_free);
                     cur = base;
                 }
+                AstExpr::Deref { expr, .. } if projected => cur = expr,
                 _ => break,
             }
             projected = true;
@@ -4055,6 +4060,20 @@ impl<'m> Lowerer<'m> {
             (loaded, inner_ty)
         } else {
             (val, ty)
+        }
+    }
+
+    /// The value in the reference `val`, for a payload that is read from it.
+    fn held_in_ref(
+        &mut self,
+        val: ValueId,
+        ty: IrType,
+        index: usize,
+        span: Span,
+    ) -> (ValueId, IrType) {
+        match crate::parser::ast::payload_of(index) {
+            Some(_) => self.auto_deref_if_mut_ref(val, ty, span),
+            None => (val, ty),
         }
     }
 
@@ -8417,6 +8436,10 @@ impl<'m> Lowerer<'m> {
 
             AstExpr::TupleIndex { base, index, span } => {
                 let (base_val, base_ty, base_place) = self.resolve_ast_place(base)?;
+                let (base_val, base_ty) = self.held_in_ref(base_val, base_ty, *index, *span);
+                if let Some(part) = self.read_payload(base_val, &base_ty, *index, *span) {
+                    return Ok(part);
+                }
                 if let Some((slot, mut projections)) = base_place {
                     projections.push(*index);
                     self.builder.record_place_event(
@@ -10992,7 +11015,9 @@ impl<'m> Lowerer<'m> {
                 self.field_type(&self.ast_place_type(base)?, field)
             }
             AstExpr::TupleIndex { base, index, .. } => {
-                part_type(self.ast_place_type(base)?, Some(*index))
+                let of = self.ast_place_type(base)?;
+                self.payload_type(&of, *index)
+                    .or_else(|| part_type(of, Some(*index)))
             }
             AstExpr::Index { base, .. } => part_type(self.ast_place_type(base)?, None),
             AstExpr::Deref { expr, .. } => self.ast_place_type(expr),
@@ -11358,6 +11383,17 @@ impl<'m> Lowerer<'m> {
         span: Span,
     ) -> Result<(), LowerError> {
         let (base_val, base_ty) = self.lower_expr(base)?;
+        if self.payload_type(&base_ty, index).is_some() {
+            let result = self.rebuild_payload(base_val, &base_ty, index, value_val, span);
+            return self.store_aggregate_to_base(
+                base,
+                index,
+                result,
+                base_ty,
+                span,
+                "cannot change this payload: it must belong to a variable",
+            );
+        }
         let elem_types = match &base_ty {
             IrType::Tuple(elems) => elems.clone(),
             _ => {

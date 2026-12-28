@@ -57,7 +57,7 @@ The order:
 - Variables are dropped last to first, and the parts of a value first to last.
 - A temporary passed to a call by reference is dropped right after the call. The value of a statement that nothing uses is dropped right after the statement. `val _ = make()` keeps the value to the end of the block.
 - Assigning to a variable or a field drops the old value before the new one is stored.
-- The parts that a `when` or `if let` arm names of a temporary are dropped where the arm ends, first to last. Of a variable, only the parts that the arm changes, lends with `&mut` or gives away leave it; the rest is dropped with the variable.
+- The parts that a `when` or `if let` arm names of a temporary are dropped where the arm ends, first to last. Of a variable, only the parts that the arm changes, lends with `&mut` or gives away leave it; the rest is dropped with the variable. Of a variable matched with `&mut`, a part stays in it when the arm changes it, and is dropped with it.
 - The names of `val (a, b) = pair` are variables: `b` is dropped before `a`.
 
 `src/pass/owned_drops.rs` decides on every way through a function which value is still there. Where that differs between the ways that meet, it keeps a flag on the stack, so `drop` runs once for each value and never for one that was given away.

@@ -958,6 +958,10 @@ push(items, 1); push(items, 2); push(items, 3);
 for item in items { print(to_str(item)); }
 ```
 
+`VAR` is bound to a copy of the element. When `LIST_EXPR` is `&mut PLACE`, or a
+variable of type `&mut list<T>` or `&mut [T; N]`, `VAR` refers to the element
+itself: `*VAR = EXPR` and `VAR.field = EXPR` change the list or array.
+
 ### 6.9 Parallel For
 
 ```
@@ -1040,7 +1044,21 @@ when x {
 > **Implementation note (v1.0.0-rc1):** Guard expressions are fully supported and
 > integrated natively at runtime in both JIT and compiled binary builds.
 
-### 7.3 Exhaustiveness
+### 7.3 Changing the Matched Value
+
+The names of a pattern are bound to copies of the parts. When the scrutinee is
+`&mut PLACE`, or a variable that is a `&mut` reference, each name refers to its
+part of the matched value instead. Assigning to the part (`*x = EXPR`), to
+something in it (`x.field = EXPR`), or lending it (`&mut x`, a method with
+`self: &mut Self`) changes the matched value. This holds for `when`, `if let`
+and `while let`, in guards, and at any depth of the pattern, except for the
+rest of a slice pattern (`..rest`), which is a list of its own.
+
+- A closure, `spawn` or `par for` body cannot use a name whose part is changed (E0128).
+- A changed part whose type has a destructor cannot be moved out (E0507).
+- If the value has become another variant when a name is used, the program stops with E0406.
+
+### 7.4 Exhaustiveness
 
 The compiler checks that all possible values are covered, inside payloads,
 records, tuples and lists too. If a `when` expression is non-exhaustive, a

@@ -5,7 +5,7 @@ use crate::ir::block::BlockId;
 use crate::ir::instr::{BinOp, IrInstr, ScalarUnaryOp};
 use crate::ir::types::{DType, IrType};
 use crate::ir::value::ValueId;
-use crate::parser::ast::AstWhenPattern;
+use crate::parser::ast::{payload_of, AstWhenPattern};
 use crate::parser::lexer::Span;
 
 use super::control::{Code, Lowered, Names, Way};
@@ -592,6 +592,175 @@ impl<'m> Lowerer<'m> {
             index,
             result_ty: ty.clone(),
         })
+    }
+
+    /// The type of the payload `index` (`payload_index`) of a `ty`.
+    pub(super) fn payload_type(&self, ty: &IrType, index: usize) -> Option<IrType> {
+        let (variant, field) = payload_of(index)?;
+        match (ty, variant, field) {
+            (IrType::Option(inner), 1, 0) => Some((**inner).clone()),
+            (IrType::ResultType(ok, _), 0, 0) => Some((**ok).clone()),
+            (IrType::ResultType(_, err), 1, 0) => Some((**err).clone()),
+            (IrType::Enum { .. }, ..) => {
+                let (_, _, fields) = self.choice_of(ty)?;
+                fields.get(variant)?.get(field).cloned()
+            }
+            _ => None,
+        }
+    }
+
+    /// The payload `index` of `base`. It is there, unless the arm that names
+    /// it has put another variant in its place; then the program stops.
+    pub(super) fn read_payload(
+        &mut self,
+        base: ValueId,
+        ty: &IrType,
+        index: usize,
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let part_ty = self.payload_type(ty, index)?;
+        let (variant, field) = payload_of(index)?;
+        self.check_variant(base, ty, variant, span);
+        let part = self.payload(base, ty, variant, field, &part_ty);
+        Some((part, part_ty))
+    }
+
+    fn payload(
+        &mut self,
+        operand: ValueId,
+        of: &IrType,
+        variant_idx: usize,
+        field_idx: usize,
+        ty: &IrType,
+    ) -> ValueId {
+        let result_ty = ty.clone();
+        self.emit(ty.clone(), |result| match (of, variant_idx) {
+            (IrType::Option(_), _) => IrInstr::OptionUnwrap {
+                result,
+                operand,
+                result_ty,
+            },
+            (IrType::ResultType(..), 0) => IrInstr::ResultUnwrap {
+                result,
+                operand,
+                result_ty,
+            },
+            (IrType::ResultType(..), _) => IrInstr::ResultUnwrapErr {
+                result,
+                operand,
+                result_ty,
+            },
+            _ => IrInstr::ExtractVariantField {
+                result,
+                operand,
+                variant_idx,
+                field_idx,
+                result_ty,
+            },
+        })
+    }
+
+    /// Stops the program unless `base` is the variant `variant`.
+    fn check_variant(&mut self, base: ValueId, ty: &IrType, variant: usize, span: Span) {
+        let is_it = match ty {
+            IrType::Option(_) => self.emit(BOOL, |result| IrInstr::IsSome {
+                result,
+                operand: base,
+            }),
+            IrType::ResultType(..) => {
+                let ok = self.emit(BOOL, |result| IrInstr::IsOk {
+                    result,
+                    operand: base,
+                });
+                if variant == 0 {
+                    ok
+                } else {
+                    self.not(ok)
+                }
+            }
+            _ => {
+                let tag = self.emit(I64, |result| IrInstr::GetVariantTag {
+                    result,
+                    operand: base,
+                });
+                let want = self.whole(variant as i64, &I64);
+                self.compares(BinOp::CmpEq, tag, want)
+            }
+        };
+        let yes = self.builder.create_block(Some("payload"));
+        let no = self.builder.create_block(Some("no_payload"));
+        self.branch(is_it, yes, no);
+        self.builder.set_current_block(no);
+        let msg = self.emit(IrType::Str, |result| IrInstr::ConstStr {
+            result,
+            value:
+                "a name in this pattern refers to a part of a value that has become another variant"
+                    .to_string(),
+        });
+        self.builder.push_instr(
+            IrInstr::Panic {
+                msg,
+                span_byte: Some(span.start.0),
+            },
+            None,
+        );
+        self.builder.set_current_block(yes);
+    }
+
+    /// `base` built again with `value` as its payload `index`, for
+    /// `rebuild_with`.
+    pub(super) fn rebuild_payload(
+        &mut self,
+        base: ValueId,
+        ty: &IrType,
+        index: usize,
+        value: ValueId,
+        span: Span,
+    ) -> ValueId {
+        let (variant_idx, field) = payload_of(index).expect("the index of a payload");
+        self.check_variant(base, ty, variant_idx, span);
+        let result_ty = ty.clone();
+        let result = match (ty, variant_idx) {
+            (IrType::Option(_), _) => self.emit(ty.clone(), |result| IrInstr::MakeSome {
+                result,
+                value,
+                result_ty,
+            }),
+            (IrType::ResultType(..), 0) => self.emit(ty.clone(), |result| IrInstr::MakeOk {
+                result,
+                value,
+                result_ty,
+            }),
+            (IrType::ResultType(..), _) => self.emit(ty.clone(), |result| IrInstr::MakeErr {
+                result,
+                value,
+                result_ty,
+            }),
+            _ => {
+                let all = self.choice_of(ty).map(|(_, _, fields)| fields);
+                let all =
+                    all.and_then(|mut fields| Some(std::mem::take(fields.get_mut(variant_idx)?)));
+                let mut fields = Vec::new();
+                for (i, part_ty) in all.unwrap_or_default().iter().enumerate() {
+                    fields.push(if i == field {
+                        value
+                    } else {
+                        self.payload(base, ty, variant_idx, i, part_ty)
+                    });
+                }
+                self.emit(ty.clone(), |result| IrInstr::MakeVariant {
+                    result,
+                    variant_idx,
+                    fields,
+                    result_ty,
+                })
+            }
+        };
+        self.builder
+            .place_meta_mut()
+            .rebuilds
+            .insert(result, (base, index));
+        result
     }
 
     /// Element `index` of `of`, a list or a fixed array of type `ty`.

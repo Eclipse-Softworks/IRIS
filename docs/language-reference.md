@@ -159,6 +159,13 @@ for i in 0..10 {
 }
 ```
 
+### for (list or array)
+
+```iris
+for name in names { print(name) }      // name is a copy
+for n in &mut counts { *n = *n + 1 }   // n is the element itself
+```
+
 ### loop / break / continue
 
 ```iris
@@ -240,6 +247,17 @@ if let some((name, n)) = entry { println(f"{name}: {n}") }
 val (a, b) = pair
 val some(first) = maybe     // stops with E0406 when `maybe` is none
 ```
+
+The names of a pattern are copies of the parts. Matched with `&mut`, they are
+the parts themselves, and a change stays in the value:
+
+```iris
+if let some(s) = &mut newest { s.offset = 0.5 }
+when &mut state { State.Busy(n) => { *n = *n + 1 }, _ => {} }
+```
+
+A closure or a thread cannot use a name that is changed this way (E0128), and
+a part with a `drop` cannot be changed and given away in the same arm (E0507).
 
 ### defer
 

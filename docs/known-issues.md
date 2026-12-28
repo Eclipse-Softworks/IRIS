@@ -8715,6 +8715,22 @@ Found 2026-12-26 while checking the limits of #24 and #73. All of these programs
 **Verified** on both backends: `tests/test_shared_reads.iris`, `tests/cases/thread_state.txt` and `tests/cases/parallel_writes.txt`. No program in this repository is newly refused.
 **Limits:** a change made in a `drop` is not seen, nor one by a closure that reaches the thread through a list, a record or a channel. `n = n + 1` for a number of the state is found; `if n < 5 { n = 5 }` in two threads is not.
 
+## 329. Changes to what a pattern or a loop finds through `&mut` were lost — **FIXED**
+
+Found 2026-12-28 in a window that kept its connection in an `option`:
+
+```iris
+if let some(c) = &mut app.cable { c.socket = 7 }
+```
+
+`app.cable` stayed as it was, on both backends and without a warning. The pattern took the part out of a copy, and the change went to that. The same happened in `when` and `while let`, with every kind of pattern, in `for c in &mut xs { c.n = 9 }`, and when the name was passed on with `&mut c`. `f(&mut (*p).part)` lost its change, too, where `f(&mut p.part)` kept it.
+
+**Fixed:** a name that is changed there is another name for its place in the value, as `r` is after `val r = &mut h.n` (`compiler::kept_parts`). The payload of a variant is a place like a field. A name that is only read is what it was, so programs without such changes compile to the same code. `*n = 5` for a number and `f(c)` for a function with a `&mut` parameter were refused and are accepted.
+
+**Limits:** a closure or a thread cannot use such a name (E0128). A part with a destructor cannot be changed and given away in the same arm (E0507). A change after the value has become another variant stops the program (E0406), it is not found when compiling. `..rest` of a list pattern is a list of its own, as before. `val (a, b) = &mut pair` is refused (E0124).
+
+**Verified** on both backends, with destructors and for leaks: `tests/cases/changed_in_patterns.txt`. No program in this repository relied on the old behaviour.
+
 ## RC1 capability boundaries (2026-09-01)
 
 The following are deliberate supported boundaries rather than silent stubs:

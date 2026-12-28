@@ -32,6 +32,7 @@ use crate::ir::instr::{InstrId, IrInstr};
 use crate::ir::module::{IrModule, STATE_INIT_FN};
 use crate::ir::types::{DType, IrType};
 use crate::ir::value::{ValueDef, ValueId};
+use crate::parser::ast::payload_of;
 
 pub(crate) use glue::{Glue, DYN_DROP, DYN_DROP_FN};
 use holds::Keeps;
@@ -45,6 +46,61 @@ pub(crate) enum Step {
 }
 
 type Path = Vec<Step>;
+
+/// The step to the part that a rebuilt value has changed: a field or element,
+/// or the payload of a variant (`payload_index`).
+fn step_to(part: usize) -> Step {
+    match payload_of(part) {
+        Some((variant, field)) => Step::Payload(variant, field),
+        None => Step::Field(part),
+    }
+}
+
+/// Which operand of the instruction that rebuilds a value is that part.
+fn field_in(part: usize) -> usize {
+    payload_of(part).map_or(part, |(_, field)| field)
+}
+
+/// Reads the part `part`, a `result_ty`, of `base`, an `of`.
+fn part_of(result: ValueId, base: ValueId, of: &IrType, part: usize, result_ty: IrType) -> IrInstr {
+    let operand = base;
+    match (of, payload_of(part)) {
+        (IrType::Option(_), Some(_)) => IrInstr::OptionUnwrap {
+            result,
+            operand,
+            result_ty,
+        },
+        (IrType::ResultType(..), Some((0, _))) => IrInstr::ResultUnwrap {
+            result,
+            operand,
+            result_ty,
+        },
+        (IrType::ResultType(..), Some(_)) => IrInstr::ResultUnwrapErr {
+            result,
+            operand,
+            result_ty,
+        },
+        (_, Some((variant_idx, field_idx))) => IrInstr::ExtractVariantField {
+            result,
+            operand,
+            variant_idx,
+            field_idx,
+            result_ty,
+        },
+        (IrType::Tuple(_), None) => IrInstr::GetElement {
+            result,
+            base,
+            index: part,
+            result_ty,
+        },
+        _ => IrInstr::GetField {
+            result,
+            base,
+            field_index: part,
+            result_ty,
+        },
+    }
+}
 
 /// Whether dropping a `ty` runs code. `own` says whether a record or choice
 /// implements `Drop` itself, `behind_dyn` whether a trait has a value that
@@ -864,7 +920,14 @@ impl<'a> Flow<'a> {
             | IrInstr::DynCall { .. }
             | IrInstr::CallExtern { .. }
             | IrInstr::ResumeCont { .. } => Kind::Own,
-            IrInstr::MakeTuple { .. } if meta.rebuilds.contains_key(&result) => Kind::Own,
+            IrInstr::MakeTuple { .. }
+            | IrInstr::MakeSome { .. }
+            | IrInstr::MakeOk { .. }
+            | IrInstr::MakeErr { .. }
+                if meta.rebuilds.contains_key(&result) =>
+            {
+                Kind::Own
+            }
             // `ok(1)` of a `result<i64, Guard>` holds nothing borrowed.
             _ if Self::wraps(instr)
                 .is_some_and(|(_, parts)| !parts.iter().any(|p| self.needs(*p))) =>
@@ -1721,12 +1784,20 @@ impl<'a> Flow<'a> {
                 return self.scope_end(*value, state, live);
             }
             IrInstr::MakeStruct { result, fields, .. }
+            | IrInstr::MakeVariant { result, fields, .. }
             | IrInstr::MakeTuple {
                 result,
                 elements: fields,
                 ..
             } if meta.rebuilds.contains_key(result) => {
                 missing = self.rebuild(*result, fields, state)?;
+            }
+            IrInstr::MakeSome { result, value, .. }
+            | IrInstr::MakeOk { result, value, .. }
+            | IrInstr::MakeErr { result, value, .. }
+                if meta.rebuilds.contains_key(result) =>
+            {
+                missing = self.rebuild(*result, &[*value], state)?;
             }
             IrInstr::CellNew { result, init, .. } => {
                 if self.own_cell(*result) {
@@ -1909,9 +1980,10 @@ impl<'a> Flow<'a> {
         state: &mut State,
     ) -> Result<Missing, PassError> {
         let (from, part) = self.f.place_meta.rebuilds[&result];
-        let Some(&value) = fields.get(part) else {
+        let Some(&value) = fields.get(field_in(part)) else {
             return Ok(vec![]);
         };
+        let step = step_to(part);
         if !self.needs(result) {
             return Ok(vec![]);
         }
@@ -1922,7 +1994,7 @@ impl<'a> Flow<'a> {
             return Err(self.changed_element(result));
         }
         let mut old_part = old.clone();
-        old_part.path.push(Step::Field(part));
+        old_part.path.push(step);
         let same = self.place(value).as_ref() == Some(&old_part);
         if !same && self.needs(value) {
             let new = if self.is_lent(value) {
@@ -1934,25 +2006,9 @@ impl<'a> Flow<'a> {
                     // The old part went into it.
                 } else if self.missing(&old_part, state).is_some() && self.out.on {
                     let ty = self.ty(value).cloned().expect("a new part has a type");
-                    let step = part;
-                    let is_tuple = matches!(self.ty(from), Some(IrType::Tuple(_)));
-                    let held = self.out.emit(ty.clone(), |result| {
-                        if is_tuple {
-                            IrInstr::GetElement {
-                                result,
-                                base: from,
-                                index: step,
-                                result_ty: ty,
-                            }
-                        } else {
-                            IrInstr::GetField {
-                                result,
-                                base: from,
-                                field_index: step,
-                                result_ty: ty,
-                            }
-                        }
-                    });
+                    let of = self.ty(from).cloned().expect("what is rebuilt has a type");
+                    let held =
+                        (self.out).emit(ty.clone(), |result| part_of(result, from, &of, part, ty));
                     self.drop_place(state, &old_part, Some(held));
                 } else {
                     self.drop_place(state, &old_part, None);
@@ -1960,9 +2016,9 @@ impl<'a> Flow<'a> {
                 new
             };
             let mut missing = self.missing(&old, state).unwrap_or_default();
-            missing.retain(|(p, ..)| p.first() != Some(&Step::Field(part)));
+            missing.retain(|(p, ..)| p.first() != Some(&step));
             missing.extend(new.into_iter().map(|(mut p, c, from)| {
-                p.insert(0, Step::Field(part));
+                p.insert(0, step);
                 (p, c, from)
             }));
             self.mark_moved(&old, state);
@@ -2001,13 +2057,21 @@ impl<'a> Flow<'a> {
                 | IrInstr::ArrayStore { value, .. }
                 | IrInstr::MapSet { value, .. } => *value == v,
                 IrInstr::MakeStruct { result, fields, .. }
+                | IrInstr::MakeVariant { result, fields, .. }
                 | IrInstr::MakeTuple {
                     result,
                     elements: fields,
                     ..
                 } => {
                     let rebuilt = self.f.place_meta.rebuilds.get(result);
-                    rebuilt.is_some_and(|(_, part)| fields.get(*part) == Some(&v))
+                    rebuilt.is_some_and(|(_, part)| fields.get(field_in(*part)) == Some(&v))
+                        && self.is_stored(*result)
+                }
+                IrInstr::MakeSome { result, value, .. }
+                | IrInstr::MakeOk { result, value, .. }
+                | IrInstr::MakeErr { result, value, .. } => {
+                    *value == v
+                        && self.f.place_meta.rebuilds.contains_key(result)
                         && self.is_stored(*result)
                 }
                 _ => false,

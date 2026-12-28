@@ -6,7 +6,10 @@
 //! the place itself: `*r = 5` is `h.n = 5`, and `f(r)` is `f(&mut h.n)`. An
 //! index is computed once, where the reference is made.
 
+mod lent_names;
+
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::{free_symbol_uses, plain, rewrite_block, BoundNames, Names};
@@ -14,6 +17,8 @@ use crate::diagnostics::Diagnostic;
 use crate::error::LowerError;
 use crate::parser::ast::{AstBlock, AstExpr, AstModule, AstStmt, AstType, Ident};
 use crate::parser::lexer::Span;
+use lent_names::Known;
+pub(super) use lent_names::{write_arms, write_loop};
 
 /// The references kept in the scopes around the code being rewritten.
 #[derive(Clone, Default)]
@@ -22,6 +27,9 @@ pub(super) struct Kept {
     parts: Vec<Part>,
     /// The first use that no place can stand for.
     wrong: Rc<RefCell<Option<LowerError>>>,
+    known: Rc<Known>,
+    /// The variables of the function that are `&mut` themselves.
+    references: Rc<HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -36,18 +44,30 @@ struct Part {
 
 /// Writes the place for every reference to a part that `ast` keeps.
 pub(crate) fn expand(ast: &mut AstModule) -> Result<(), LowerError> {
-    let names = Names {
-        kept_parts: Some(Kept::default()),
-        ..Names::default()
-    };
-    let functions = (ast.functions.iter_mut())
-        .chain(ast.impls.iter_mut().flat_map(|i| &mut i.methods))
-        .filter(|f| keeps_a_part(&f.body));
+    let known = Rc::new(Known::of(ast));
+    let functions =
+        (ast.functions.iter_mut()).chain(ast.impls.iter_mut().flat_map(|i| &mut i.methods));
     for f in functions {
+        let references = lent_names::references_in(f);
+        if !keeps_a_part(&f.body) && !lent_names::takes_apart(f, &references) {
+            continue;
+        }
+        let kept = Kept {
+            known: known.clone(),
+            references: Rc::new(references),
+            ..Kept::default()
+        };
+        let wrong = kept.wrong.clone();
+        let names = Names {
+            kept_parts: Some(kept),
+            ..Names::default()
+        };
         rewrite_block(&mut f.body, &names, &mut super::param_bindings(&f.params));
+        if let Some(wrong) = wrong.take() {
+            return Err(wrong);
+        }
     }
-    let wrong = names.kept_parts.and_then(|kept| kept.wrong.take());
-    wrong.map_or(Ok(()), Err)
+    Ok(())
 }
 
 /// Few functions do, and the others are left as they are.
@@ -188,6 +208,10 @@ pub(super) fn split_block(block: &mut AstBlock, names: &Names, bound: &mut Bound
     let made = |s: &AstStmt| match s {
         AstStmt::Let { init, .. } => match init.as_ref() {
             AstExpr::Ident(r) => kept.parts.iter().any(|p| p.name == r.name),
+            // `c` of `some(c)` may be such a name itself.
+            AstExpr::RefMut { expr, .. } if matches!(expr.as_ref(), AstExpr::Ident(_)) => {
+                matches!(expr.as_ref(), AstExpr::Ident(r) if kept.part(&r.name, bound).is_some())
+            }
             init => part_of(init).is_some(),
         },
         _ => false,

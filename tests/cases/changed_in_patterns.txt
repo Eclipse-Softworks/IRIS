@@ -1,0 +1,532 @@
+Changing what a pattern or a loop has taken out of a value lent with `&mut`.
+
+=== every kind of pattern reaches its part
+--- main.iris
+record C { n: i64 = 1 }
+record P { a: C = C {}, t: (i64, C) = (1, C {}) }
+choice K { Num(C), Two(i64, C, str), Off }
+def show(k: &K) -> str {
+    when k { K.Num(c) => f"num {c.n}", K.Two(i, c, s) => f"two {i} {c.n} {s}", K.Off => "off" }
+}
+def main() -> i64 {
+    var o: option<K> = some(K.Two(1, C {}, "s"))
+    when &mut o { some(K.Two(i, c, s)) => { c.n = 5; *i = 8; *s = "new" }, _ => {} }
+    println(show(&unwrap(o)))
+    var p = P {}
+    when &mut p { P { a, t: (k, c) } => { a.n = 3; *k = 4; c.n = c.n + 6 } }
+    println(f"{p.a.n} {p.t.0} {p.t.1.n}")
+    var r: result<C, str> = err("bad")
+    when &mut r { ok(c) => { c.n = 2 }, err(e) => { *e = *e + "!" } }
+    when &r { ok(c) => println(c.n), err(e) => println(e) }
+    var x: option<i64> = some(1)
+    if let some(n) = &mut x { *n += 41 }
+    println(unwrap(x))
+    0
+}
+--- prints
+two 8 5 new
+3 4 7
+bad!
+42
+
+=== through a parameter, an element, a kept reference, a guard and early exits
+--- main.iris
+record C { n: i64 = 1 }
+record A { c: option<C> = none(), many: list<option<C>> = list() }
+def bump(c: &mut C) -> i64 { c.n += 1; c.n }
+impl C { def grow(self: &mut Self, by: i64) { self.n += by } }
+def through(o: &mut option<C>) -> i64 {
+    if let some(c) = o { return bump(c) }
+    0
+}
+def find(a: &mut A, i: i64) -> option<i64> {
+    var step = i
+    if let some(c) = &mut a.many[step] {
+        step = 0
+        c.grow(10)
+        return some(c.n)
+    }
+    none()
+}
+def main() -> i64 {
+    var a = A { c: some(C {}), many: list(some(C {}), some(C { n: 5 }), none()) }
+    println(through(&mut a.c))
+    println(through(&mut a.c))
+    println(unwrap(find(&mut a, 1)))
+    println(is_none(find(&mut a, 2)))
+    if let some(c) = &a.many[1] { println(c.n) }
+    if let some(c) = &a.many[0] { println(c.n) }
+    val r = &mut a.c
+    if let some(c) = r { c.n = 50 }
+    when &mut a.c { some(c) if c.n > 60 => { c.n = 0 }, some(c) if bump(&mut c) > 50 => { c.n += 100 }, _ => {} }
+    if let some(c) = &a.c { println(c.n) }
+    var turns = 0
+    while let some(c) = &mut a.c { c.n -= 100; turns += 1; if c.n < 0 { break } }
+    println(turns)
+    if let some(c) = &a.c { println(c.n) }
+    0
+}
+--- prints
+2
+3
+15
+true
+15
+1
+151
+2
+-49
+
+=== loops over `&mut`
+--- main.iris
+record C { n: i64 = 1 }
+def twice(xs: &mut list<C>) { for c in xs { c.n = c.n * 2 } }
+def main() -> i64 {
+    var xs = list(C {}, C { n: 2 }, C { n: 3 })
+    for c in &mut xs { if c.n == 2 { continue }; c.n += 10 }
+    twice(&mut xs)
+    println(f"{xs[0].n} {xs[1].n} {xs[2].n}")
+    var a = [1, 2, 3]
+    for v in &mut a { *v = *v * 3 }
+    println(a[0] + a[1] * 10 + a[2] * 100)
+    var os: [option<C>; 2] = [some(C {}), none()]
+    for o in &mut os { if let some(c) = o { c.n = 77 } }
+    if let some(c) = &os[0] { println(c.n) }
+    var rows = list([1, 2], [3, 4])
+    for row in &mut rows { row[1] = 0; for v in &mut row { *v += 1 } }
+    println(f"{rows[0][0]} {rows[0][1]} {rows[1][0]} {rows[1][1]}")
+    for outer c in &mut xs { for i in 0..3 { if i == 1 { continue outer }; c.n = i }; c.n = 100 }
+    println(f"{xs[0].n} {xs[1].n} {xs[2].n}")
+    0
+}
+--- prints
+22 4 26
+963
+77
+2 1 4 1
+0 0 0
+
+=== what is changed stays where it is, and is dropped once
+--- main.iris
+record G { id: i64, n: i64 = 0 }
+impl Drop for G { def drop(self: G) { println(f"drop {self.id} {self.n}") } }
+choice K { One(G), Two(G, G), Off }
+def main() -> i64 {
+    var x: option<G> = some(G { id: 1 })
+    if let some(g) = &mut x { g.n = 7; println("changed") }
+    println("after")
+    if let some(g) = &x { println(g.n) }
+    if let some(g) = &mut x { *g = G { id: 2 } }
+    println("replaced")
+    var k = K.Two(G { id: 3 }, G { id: 4 })
+    when &mut k { K.Two(a, b) => { a.n = 1; b.n = 2; *a = G { id: 5 } }, _ => {} }
+    println("two")
+    var r: result<G, str> = ok(G { id: 6 })
+    when &mut r { ok(g) => { g.n = 9 }, err(e) => {} }
+    var xs = list(G { id: 7 }, G { id: 8 })
+    for g in &mut xs { g.n = 3 }
+    var ys: list<option<G>> = list(some(G { id: 9 }), none())
+    for y in &mut ys { if let some(g) = y { g.n = 4 } }
+    println("end")
+    0
+}
+--- prints
+changed
+after
+7
+drop 1 7
+replaced
+drop 3 1
+two
+end
+drop 9 4
+drop 7 3
+drop 8 3
+drop 6 9
+drop 5 0
+drop 4 2
+drop 2 0
+
+=== a name that is only read is what it was
+--- main.iris
+record C { n: i64 = 1, name: str = "a" }
+def take(c: C) -> i64 { c.n }
+def main() -> i64 {
+    var x: option<C> = some(C {})
+    if let some(c) = &mut x { println(c.n + take(c)); x = none() }
+    println(is_none(x))
+    var y: option<C> = some(C {})
+    if let some(c) = y { var d = c; d.n = 5; println(d.n) }
+    if let some(c) = &mut y { c.n = 2; x = some(C { n: 9 }); println(c.n) }
+    println(unwrap(y).n + unwrap(x).n)
+    0
+}
+--- prints
+2
+true
+5
+2
+11
+
+=== two variants with one arm
+--- main.iris
+record C { n: i64 = 1 }
+choice K { A(C), B(C) }
+def main() -> i64 {
+    var k = K.A(C {})
+    when &mut k { K.A(c) | K.B(c) => { c.n = 2 } }
+    when &k { K.A(c) | K.B(c) => println(c.n) }
+    0
+}
+--- prints
+2
+
+=== the value becomes another variant while a name refers to it
+--- main.iris
+record C { n: i64 = 1 }
+choice K { Num(C), Off }
+def main() -> i64 {
+    var k = K.Num(C {})
+    println("begins")
+    when &mut k { K.Num(c) => { c.n = 2; k = K.Off; c.n = 3 }, _ => {} }
+    0
+}
+--- stops
+begins
+exit 101
+E0406 at 6:20: program panicked: a name in this pattern refers to a part of a value that has become another variant
+
+=== a chain is walked and grown in place
+--- main.iris
+record Node { v: i64, next: option<Node> = none() }
+def append(n: &mut Node, v: i64) {
+    if let some(next) = &mut n.next { append(next, v) } else { n.next = some(Node { v: v }) }
+}
+def double(n: &mut Node) {
+    n.v = n.v * 2
+    if let some(next) = &mut n.next { double(&mut next) }
+}
+def show(n: &Node) -> str {
+    if let some(next) = &n.next { f"{n.v} {show(next)}" } else { to_str(n.v) }
+}
+def main() -> i64 {
+    var head = Node { v: 1 }
+    for v in 2..5 { append(&mut head, v) }
+    double(&mut head)
+    println(show(&head))
+    0
+}
+--- prints
+2 4 6 8
+
+=== in methods, with `else`, a value, `?` and an index that is computed once
+--- main.iris
+record C { n: i64 = 1 }
+record Box { c: option<C> = some(C {}), log: list<str> = list() }
+impl Box {
+    def add(self: &mut Self, by: i64) -> i64 {
+        if let some(c) = &mut self.c { c.n += by; c.n } else { -1 }
+    }
+    def check(self: &mut Self, limit: i64) -> result<i64, str> {
+        when &mut self.c {
+            some(c) => {
+                c.n = c.n * 2
+                val ok_ = small(c.n, limit)?
+                c.n = c.n + ok_
+                ok(c.n)
+            },
+            none => err("empty"),
+        }
+    }
+}
+def small(n: i64, limit: i64) -> result<i64, str> { if n < limit { ok(1) } else { err(f"{n} is too large") } }
+var asked: i64 = 0
+def next() -> i64 { asked += 1; asked - 1 }
+def main() -> i64 {
+    var b = Box {}
+    println(b.add(4))
+    println(b.check(100))
+    println(b.check(10))
+    println(b.add(0))
+    b.c = none()
+    println(b.add(4))
+    println(b.check(9))
+    var xs = list(some(C {}), some(C { n: 20 }))
+    if let some(c) = &mut xs[next()] { c.n += 1; c.n += 1 }
+    if let some(c) = &mut xs[next()] { c.n += 1; c.n += 1 }
+    println(f"{asked} {unwrap(xs[0]).n} {unwrap(xs[1]).n}")
+    0
+}
+--- prints
+5
+ok(11)
+err("22 is too large")
+22
+-1
+err("empty")
+2 3 22
+
+=== another name for the name, and names that hide it
+--- main.iris
+record D { k: i64 = 0 }
+record C { n: i64 = 1, d: D = D {} }
+def main() -> i64 {
+    var x: option<C> = some(C {})
+    if let some(c) = &mut x {
+        val r = &mut c.d
+        r.k = 3
+        val s = &mut c
+        s.n = 4
+        if s.n == 4 { var c = C { n: 50 }; c.n += 1; println(c.n) }
+        c.n += 1
+    }
+    println(unwrap(x).n * 10 + unwrap(x).d.k)
+    0
+}
+--- prints
+51
+53
+
+=== values that are shared, copied or generic
+--- main.iris
+record Pair[T] { a: T, b: T }
+def swap[T](p: &mut option<Pair<T>>) {
+    if let some(q) = p { val t = q.a; q.a = q.b; q.b = t }
+}
+trait Shape { def area(self) -> i64
+    def grow(self: &mut Self) -> unit }
+record Sq { s: i64 }
+impl Shape for Sq { def area(self) -> i64 { self.s * self.s }
+    def grow(self: &mut Self) { self.s += 1 } }
+def main() -> i64 {
+    var p: option<Pair<str>> = some(Pair { a: "left", b: "right" })
+    swap(&mut p)
+    println(unwrap(p).a)
+    var l: option<list<i64>> = some(list(1))
+    if let some(xs) = &mut l { push(xs, 2); xs[0] = 7 }
+    println(unwrap(l))
+    var a: option<[i64; 3]> = some([1, 2, 3])
+    val before = a.clone()
+    if let some(xs) = &mut a { xs[1] = 9 }
+    println(f"{unwrap(a)} {unwrap(before)}")
+    var o: option<Sq> = some(Sq { s: 2 })
+    if let some(s) = &mut o { s.grow(); println(s.area()) }
+    println(unwrap(o).area())
+    0
+}
+--- prints
+right
+[7, 2]
+[1, 9, 3] [1, 2, 3]
+9
+9
+
+=== a closure cannot change it
+--- main.iris
+record C { n: i64 = 1 }
+def main() -> i64 {
+    var x: option<C> = some(C {})
+    if let some(c) = &mut x {
+        c.n = 2
+        val f = || c.n
+        println(f())
+    }
+    0
+}
+--- refused
+E0128 at 6:17: a closure or task cannot use `c`, which refers to a part of a variable
+
+=== a part of what a reference refers to
+--- main.iris
+record C { n: i64 = 1 }
+record A { c: C = C {}, t: (i64, i64) = (1, 2) }
+def bump(c: &mut C) -> i64 { c.n += 1; c.n }
+def inc(n: &mut i64) -> i64 { *n += 1; *n }
+def part(a: &mut A) -> i64 { return bump(&mut (*a).c) + inc(&mut (*a).t.1) }
+def main() -> i64 {
+    var a = A {}
+    println(part(&mut a))
+    println(part(&mut a))
+    println(f"{a.c.n} {a.t.0} {a.t.1}")
+    0
+}
+--- prints
+5
+7
+3 1 4
+
+=== what is changed cannot be given away as well
+--- main.iris
+record G { id: i64, n: i64 = 0 }
+impl Drop for G { def drop(self: G) { println(f"drop {self.id} {self.n}") } }
+def eat(g: G) { println(f"eat {g.id} {g.n}") }
+def main() -> i64 {
+    var x: option<G> = some(G { id: 1 })
+    if let some(g) = &mut x { g.n = 1; eat(g) }
+    println("after")
+    0
+}
+--- refused
+E0507 at 6:44: cannot move `G` out of a `&mut` borrow
+
+=== with `continue`, `defer` and an index that changes
+--- main.iris
+record C { n: i64 = 1 }
+record S { items: list<option<C>> = list(), done: i64 = 0 }
+impl S {
+    def sweep(self: &mut Self) -> i64 {
+        var i = 0
+        while i < len(self.items) {
+            if let some(c) = &mut self.items[i] {
+                defer println("one")
+                c.n += i
+                i += 1
+                c.n *= 10
+                if c.n > 25 { continue }
+                c.n -= 1
+            } else { i += 1 }
+        }
+        i
+    }
+}
+def main() -> i64 {
+    var s = S { items: list(some(C {}), none(), some(C { n: 2 }), some(C { n: 0 })) }
+    println(s.sweep())
+    for i in s.items { when i { some(c) => println(c.n), none => println("-") } }
+    0
+}
+--- prints
+one
+one
+one
+4
+9
+-
+40
+30
+
+=== in async functions, closures and `try`
+--- main.iris
+record C { n: i64 = 1 }
+async def later(v: i64) -> i64 { v + 1 }
+async def work(x: i64) -> i64 {
+    var o: option<C> = some(C { n: x })
+    if let some(c) = &mut o { c.n = await later(c.n); c.n += 1 }
+    unwrap(o).n
+}
+def fails() -> result<i64, str> { err("no") }
+def main() -> i64 {
+    val t = work(5)
+    println(await t)
+    var o: option<C> = some(C {})
+    val f = |k: i64| { var q: option<C> = some(C { n: k }); if let some(c) = &mut q { c.n += 1 }; unwrap(q).n }
+    println(f(4))
+    try { if let some(c) = &mut o { c.n = 8; fails()?; } } catch e { println(e) }
+    println(unwrap(o).n)
+    0
+}
+--- prints
+7
+5
+no
+8
+
+=== choices in choices, and a payload replaced as a whole
+--- main.iris
+record G { id: i64, n: i64 = 0 }
+impl Drop for G { def drop(self: G) { println(f"drop {self.id} {self.n}") } }
+choice In { Many(list<G>), One(G) }
+choice Out { Has(In, str), Nil }
+def main() -> i64 {
+    var o = Out.Has(In.Many(list(G { id: 1 }, G { id: 2 })), "x")
+    when &mut o {
+        Out.Has(In.Many(gs), s) => { gs[1].n = 5; push(gs, G { id: 3 }); *s = s + "y" },
+        Out.Has(In.One(g), _) => { g.n = 1 },
+        Out.Nil => {},
+    }
+    when &o { Out.Has(In.Many(gs), s) => println(f"{len(gs)} {gs[1].n} {s}"), _ => println("?") }
+    when &mut o { Out.Has(i, _) => { *i = In.One(G { id: 9 }) }, _ => {} }
+    println("swapped")
+    when &mut o { Out.Has(In.One(g), _) => { g.n = 7 }, _ => {} }
+    println("end")
+    0
+}
+--- prints
+3 5 xy
+drop 1 0
+drop 2 5
+drop 3 0
+swapped
+end
+drop 9 7
+
+=== two values at once, and a grid
+--- main.iris
+record C { n: i64 = 1 }
+def main() -> i64 {
+    var a: option<C> = some(C {})
+    var b: option<C> = some(C { n: 10 })
+    if let some(x) = &mut a { if let some(y) = &mut b { val t = x.n; x.n = y.n; y.n = t } }
+    println(f"{unwrap(a).n} {unwrap(b).n}")
+    var grid = [[some(1), none()], [none(), some(4)]]
+    for row in &mut grid { for cell in &mut row { if let some(v) = cell { *v *= 2 } else { *cell = some(0) } } }
+    println(grid)
+    0
+}
+--- prints
+10 1
+[[some(2), some(0)], [some(0), some(8)]]
+
+=== choices by other names
+--- main.iris
+choice State { Busy(i64), Idle }
+type Mode = State
+mod inner {
+    pub choice Deep { A(i64), B }
+    pub def show(d: &Deep) -> i64 { when d { Deep.A(n) => n, Deep.B => 0 } }
+}
+def main() -> i64 {
+    var s: Mode = Mode.Busy(1)
+    when &mut s { Mode.Busy(n) => { *n = 5 }, _ => {} }
+    when &s { State.Busy(n) => println(n), _ => {} }
+    when &mut s { Busy(n) => { *n += 1 }, Idle => {} }
+    when &s { State.Busy(n) => println(n), _ => {} }
+    var d = inner.Deep.A(2)
+    when &mut d { inner.Deep.A(n) => { *n = 7 }, _ => {} }
+    println(inner.show(&d))
+    0
+}
+--- prints
+5
+6
+7
+
+=== a choice from another file, with and without its name
+--- lib9.iris
+pub choice Kind { One(i64), Two }
+--- main.iris
+bring "lib9.iris"
+def main() -> i64 {
+    var d = lib9.Kind.One(2)
+    when &mut d { lib9.Kind.One(n) => { *n = 7 }, _ => {} }
+    var e = Kind.One(2)
+    when &mut e { Kind.One(n) => { *n = 8 }, _ => {} }
+    when &d { lib9.Kind.One(n) => println(n), _ => {} }
+    when &e { lib9.Kind.One(n) => println(n), _ => {} }
+    0
+}
+--- prints
+7
+8
+
+=== a variant that two choices have in different places
+--- main.iris
+choice A { X(i64), Y(i64) }
+choice B { Y(i64), X(i64) }
+def main() -> i64 {
+    var a = A.X(1)
+    when &mut a { X(n) => { *n = 2 }, Y(n) => {} }
+    0
+}
+--- refused
+E0128 at 5:19: `n` cannot be changed here: the pattern does not say which part of the value it is
