@@ -1,0 +1,10 @@
+// expect: E0005 at 7:21
+// message: IRIS has no `**` operator
+
+// Issue #30: this was read as `side * (*2)`, and gave 10 instead of 25.
+def main() -> i64 {
+    val side = 5
+    val area = side ** 2
+    assert(area == 25)
+    0
+}

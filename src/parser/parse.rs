@@ -3498,7 +3498,15 @@ impl<'t> Parser<'t> {
                 Token::Percent => AstBinOp::Mod,
                 _ => break,
             };
+            let first = self.current_span();
             self.advance();
+            let second = self.current_span();
+            if matches!(op, AstBinOp::Mul)
+                && matches!(self.peek_tok(), Token::Star)
+                && first.end.0 == second.start.0
+            {
+                return Err(super::hints::no_power_operator(first.merge(second)));
+            }
             let rhs = self.parse_cast_expr()?;
             let span = lhs.span().merge(rhs.span());
             lhs = AstExpr::BinOp {
@@ -5119,11 +5127,16 @@ impl<'t> Parser<'t> {
                             }
                             e
                         }
-                        // The name lookup reports it.
-                        Err(_) => AstExpr::Ident(crate::parser::ast::Ident {
-                            name: expr_str.clone(),
-                            span: expr_span,
-                        }),
+                        // The name lookup reports it, unless the parser knows the mistake.
+                        Err(e) => {
+                            if matches!(e, ParseError::Diag { .. }) {
+                                problems.push(e);
+                            }
+                            AstExpr::Ident(crate::parser::ast::Ident {
+                                name: expr_str.clone(),
+                                span: expr_span,
+                            })
+                        }
                     };
                     // Apply type annotation if present (via `to` cast)
                     if let Some(ty) = ty_annotation {

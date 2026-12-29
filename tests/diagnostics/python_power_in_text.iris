@@ -1,0 +1,8 @@
+// expect: E0005 at 6:26
+// message: IRIS has no `**` operator
+
+def main() -> i64 {
+    val side = 5
+    println(f"area {side ** 2}")
+    0
+}

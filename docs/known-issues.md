@@ -8755,6 +8755,16 @@ Found 2026-12-29 by writing an accounting program from the documentation alone:
 **Verified** in `tests/cases/operators.txt`, `tests/cases/text.txt` and `src/pass/effect_checker.rs`.
 **Still open from the same attempt:** a result without a value (`result<unit, E>`) cannot be made, because `ok(())` is not a value. `iris test` compiles the program once for every test, and prints colour codes into a pipe.
 
+## 332. `2 ** 3` was 6 — **FIXED**
+
+Found 2026-12-29 by writing what programmers know from Python ([issue 30](https://github.com/Eclipse-Softworks/IRIS/issues/30)).
+`**` was read as `*` and a dereference, and `*3` is 3. So a power gave a product, without an error
+or a warning. Two stars without a space between them are refused after a value now, with a hint to
+`pow(x, y)`. `a * *b`, `**q` at the start of an expression and `*p = 2 * *p` work as before.
+
+**Verified** in `tests/diagnostics/python_power.iris`, `python_power_without_spaces.iris`,
+`python_power_in_text.iris` and `ok_star_dereference.iris`.
+
 ## RC1 capability boundaries (2026-09-01)
 
 The following are deliberate supported boundaries rather than silent stubs:

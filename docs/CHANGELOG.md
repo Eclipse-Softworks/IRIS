@@ -6,6 +6,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 
 ---
 
+## [Unreleased]
+
+### Correctness fixes that change accepted programs
+
+- **`2 ** 3` is an error.** IRIS has no power operator. It read this as `2 * (*3)` and gave 6 without a word. The error (E0005) points to `pow(2, 3)`. To multiply by what a reference `b` points to, write `a * *b` with a space, as `iris fmt` does; `a ** b` was accepted for that before. If a line starts with `**`, end the one before with `;`. [Issue 30](https://github.com/Eclipse-Softworks/IRIS/issues/30).
+
 ## [1.1.0-rc6] — 2026-12-29
 
 A release candidate: complete, frozen and not yet signed. Everything below since
