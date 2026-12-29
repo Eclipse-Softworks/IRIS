@@ -21,7 +21,7 @@ impl Robot {
             Reading.Distance(d) => min(self.limit, d),
             Reading.Lost(_) => self.speed / 2.0,
         }
-        Robot { speed: speed, limit: self.limit }
+        return Robot { speed: speed, limit: self.limit }
     }
 }
 
@@ -31,7 +31,7 @@ def main() -> i64 {
         robot = robot.react(reading)
         println(f"driving at {robot.speed:.2f} m/s")
     }
-    0
+    return 0
 }
 ```
 
@@ -99,7 +99,7 @@ and branches:
 def loss(weight: f64) -> f64 {
     var sum = 0.0
     for x in [1.0, 2.0, 3.0] { sum += (weight * x - 2.0 * x) * (weight * x - 2.0 * x) }
-    sum
+    return sum
 }
 
 def main() -> i64 {
@@ -110,7 +110,7 @@ def main() -> i64 {
         weight -= 0.02 * grad(w)
     }
     println(f"learned {weight:.3f}")
-    0
+    return 0
 }
 ```
 

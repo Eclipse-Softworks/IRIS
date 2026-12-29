@@ -68,14 +68,14 @@ Use a shared parameter for a reader. Return updated state to its owner or use an
 
 ```iris
 def total(xs: &list<i64>) -> i64 {
-    list_len(xs)
+    return list_len(xs)
 }
 
 def main() -> i64 {
     val xs = list(10, 20)
     assert(total(xs) == 2)
     assert(list_get(xs, 0) == 10)
-    0
+    return 0
 }
 ```
 
@@ -105,13 +105,13 @@ Channels, atomics, mutexes and task groups share runtime handles. Local task han
 Both ownership modes check explicit shared and mutable references. The compiler follows references through control-flow joins, projections, captures and calls to known functions. A returned mutable reference keeps its input borrowed until its last use. If a function can return several different inputs, the caller must leave all of them available for the duration of that borrow. Two mutable arguments must refer to disjoint storage even when one comes from a helper call.
 
 ```iris
-def forward(a: &mut i64) -> &mut i64 { a }
+def forward(a: &mut i64) -> &mut i64 { return a }
 def main() -> i64 {
     var x = 1;
     val p = forward(&mut x);
     val old = *p;
     x = 3;
-    old + x
+    return old + x
 }
 ```
 
@@ -122,7 +122,7 @@ Strict mode additionally transfers ownership of ordinary non-copyable captures t
 In this example the last read of `shared` precedes the exclusive borrow for `append`. The worker then takes ownership of `xs`. The parallel loop uses only the atomic counter.
 
 ```iris
-def append(xs: &mut list<i64>) -> i64 { push(xs, 3); len(xs) }
+def append(xs: &mut list<i64>) -> i64 { push(xs, 3); return len(xs) }
 def main() -> i64 {
     val group = task_group()
     val count = atomic(0)
@@ -137,7 +137,7 @@ def main() -> i64 {
     par for i in 0..64 { atomic_add(count, 1) }
     task_group_join(group)
     assert(atomic_load(count) == 68)
-    0
+    return 0
 }
 ```
 
