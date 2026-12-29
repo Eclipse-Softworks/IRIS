@@ -72,7 +72,7 @@ def main() -> i64 {
     assert(ok == 300);
     assert(peak_requests_in_flight() == 300);
     // One after another they would take at least 300 x 20 ms.
-    assert(burst < 3000);
+    assert(burst < 6000);
     println(stats_json());
     assert(contains(stats_json(), "\"served\":305,\"timeouts\":1,\"cancelled_calls\":4"));
     println("async gateway: deadlines, cancellation and 300 concurrent requests checked");

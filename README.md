@@ -58,8 +58,9 @@ curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/v1.1.0-rc7/i
 ```
 
 There are also `.deb`, `.rpm`, `.pkg`, `.dmg` and `.exe` installers on the
-[release page](https://github.com/Eclipse-Softworks/IRIS/releases/tag/v1.1.0-rc7). Without a
-version the scripts, Homebrew and Scoop give the latest finished release, which is older.
+[release page](https://github.com/Eclipse-Softworks/IRIS/releases/tag/v1.1.0-rc7). [Homebrew and
+Scoop](docs/BOOK.md#12-installation-and-toolchain-health) have this version, too. Without a version
+the scripts give the latest finished release, which is older.
 
 Then:
 

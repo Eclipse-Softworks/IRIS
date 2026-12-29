@@ -212,7 +212,9 @@ Check the test output for a skip on hosts without those dependencies.
 
 The tag must equal `v` followed by the manifest version. The workflow runs
 these checks on Linux before creating a GitHub release. Prerelease tags
-produce prereleases and skip stable extension and package publication.
+produce prereleases. Since 1.1.0-rc7 they also go to Homebrew, Scoop and the
+extension stores, and only the APT and RPM repositories wait for a stable
+release.
 
 ## Evidence for stable promotion
 

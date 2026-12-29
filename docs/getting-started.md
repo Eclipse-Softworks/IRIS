@@ -2,7 +2,7 @@
 
 ## Build or install
 
-Finished releases can be installed with Scoop, Homebrew or the installer script: see
+IRIS can be installed with Scoop, Homebrew or the installer script: see
 [the book](BOOK.md#12-installation-and-toolchain-health). To build the compiler with Rust and Cargo:
 
 ```text

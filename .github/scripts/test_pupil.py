@@ -310,7 +310,11 @@ class Pipeline(unittest.TestCase):
             self.assertTrue({"verify", "qualification"}.issubset(release[job]["needs"]))
         for name, job in release.items():
             if name.startswith("publish-"):
-                self.assertEqual(job["if"], "needs.release.outputs.prerelease == 'false'")
+                # Candidates go to the package managers and stores, but not to the Linux repositories.
+                wanted = ("needs.release.outputs.prerelease == 'false'" if name == "publish-linux-repos"
+                          else "needs.release.result == 'success'")
+                self.assertEqual(job["if"], wanted)
+                self.assertEqual(job["environment"], "release")
         bot = self.workflows["pupil.yml"]
         self.assertEqual(bot["on"], {"issue_comment": {"types": ["created"]}})
         job = bot["jobs"]["command"]

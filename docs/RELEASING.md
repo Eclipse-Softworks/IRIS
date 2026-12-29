@@ -23,7 +23,7 @@ git push origin v1.1.0-rc7
 2. **Native platform installers (`installers`)** — Packages `.deb`, `.rpm`, `.pkg`, `.dmg`, Windows portable `.zip`, and Windows Inno Setup `.exe`.
 3. **VS Code extension (`extension`)** — Bundles `vscode-iris/iris-lang-*.vsix`.
 4. **GitHub Release (`release`)** — Computes `SHA256SUMS.txt`, generates SLSA build-provenance attestations, and publishes all archives and installers.
-5. **Post-release automation** (runs automatically when the corresponding secrets are present):
+5. **Post-release automation** (runs when the corresponding secrets are present, after a second approval of the environment `release`; the first two also for release candidates):
    - `publish-extension` -> VS Code Marketplace & Open VSX
    - `publish-package-managers` -> Homebrew tap (`Eclipse-Softworks/homebrew-tap`), Scoop bucket (`Eclipse-Softworks/scoop-bucket`), Winget (`EclipseSoftworks.IRIS`), plus generated AUR `PKGBUILD`/`.SRCINFO`
    - `publish-linux-repos` -> Signed static APT & YUM/DNF repository trees (`packaging/linux-repo/build-repos.sh`)

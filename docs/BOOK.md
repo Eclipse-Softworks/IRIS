@@ -284,7 +284,7 @@ Let the same tool update or remove IRIS, so that its records stay right:
 
 > **Which version you get**
 >
-> Only finished releases are sent to Scoop and Homebrew. A release candidate, such as the 1.1.0-rc7 of this book, is not, so `iris --version` may show an older version. For a release candidate use the installer below, or build from source.
+> Scoop and Homebrew have the newest version, and since 1.1.0-rc7 that includes release candidates. `iris --version` shows which one you have. For a certain version use the installer below.
 
 #### Any System: the Installer
 
