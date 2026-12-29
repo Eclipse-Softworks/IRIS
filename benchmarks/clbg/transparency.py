@@ -365,7 +365,6 @@ def profile_dynamic_ir(
         bb_meta: List[Tuple[int, int, int, int, int]] = []  # (insns, cond_brs, loads, stores, calls)
         inst_lines: List[str] = []
         in_fn = False
-        brace_depth = 0
         awaiting_first_instr = False
         cur_bb_idx = -1
         bb_ins = bb_br = bb_ld = bb_st = bb_call = 0
@@ -390,7 +389,6 @@ def profile_dynamic_ir(
                 inst_lines.append(line)
                 if line.startswith("define ") and line.rstrip().endswith("{"):
                     in_fn = True
-                    brace_depth = 1
                     cur_bb_idx = len(bb_meta)
                     bb_meta.append((0, 0, 0, 0, 0))
                     awaiting_first_instr = True

@@ -78,8 +78,9 @@ def run_once(command, source):
 
 
 def output_of(command, source):
-    given = open(source, "rb") if source else subprocess.DEVNULL
-    process = subprocess.Popen(command, stdin=given, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    with open(source or os.devnull, "rb") as given:
+        # The program has a handle of its own from here on.
+        process = subprocess.Popen(command, stdin=given, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     digest, start = hashlib.sha256(), b""
     while part := process.stdout.read(1 << 20):
         # IRIS ends its lines the way of Windows when it prints text.

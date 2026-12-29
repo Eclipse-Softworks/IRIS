@@ -65,7 +65,7 @@ function progress() {
 }
 function show() {
   let hash=location.hash.slice(1);
-  try { hash=decodeURIComponent(hash) } catch {}
+  try { hash=decodeURIComponent(hash); } catch {}
   const jump=document.getElementById(Object.hasOwn(parts,hash)?parts[hash]:hash);
   if (hash==='reader') { $('#reader').focus();return; }
   const active=jump?.closest('article') || current;
@@ -123,7 +123,7 @@ $('#reader').addEventListener('click',async event=>{
     return;
   }
   const text=fig.querySelector('code').textContent;
-  try { await navigator.clipboard.writeText(text) }
+  try { await navigator.clipboard.writeText(text); }
   catch {
     const field=document.createElement('textarea');
     field.value=text;
@@ -131,7 +131,7 @@ $('#reader').addEventListener('click',async event=>{
     document.body.append(field);
     field.select();
     let copied=false;
-    try {copied=document.execCommand('copy')} catch {}
+    try { copied=document.execCommand('copy'); } catch {}
     field.remove();
     button.focus({preventScroll:true});
     if (!copied) return announce('Select the code and copy it manually.');

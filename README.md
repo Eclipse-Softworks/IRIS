@@ -163,8 +163,7 @@ called directly, and `iris bindgen` writes the declarations from a header.
 
 | | Compiler and native programs | Checked by |
 |---|---|---|
-| Windows x64, Linux x64, macOS on ARM and Intel | yes | all tests |
-| Linux ARM64 | yes | a smaller set of native programs |
+| Windows x64, Linux and macOS on x64 and ARM64 | yes | all tests |
 | Windows ARM64 | a package is built | nothing: it was never run |
 
 ## Build it yourself
