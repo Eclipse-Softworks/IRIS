@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     IRIS Language Installer for Windows (supports `irm ... | iex` and local bundles)
@@ -8,6 +8,8 @@
     requiring administrator privileges or manual toolchain setup.
 .EXAMPLE
     irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.ps1 | iex
+.EXAMPLE
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.ps1))) -Version v1.1.0-rc6
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File installer\install.ps1 -InstallDir "$env:USERPROFILE\.iris"
 #>
