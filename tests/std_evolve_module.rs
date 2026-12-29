@@ -322,3 +322,140 @@ def main() -> i64 {
         assert!(absent.contains("was not found"), "{args:?}: {absent}");
     }
 }
+
+/// A program of its own gives its host a judge and reports results, in the
+/// interpreter and as a native program with the host library.
+#[test]
+fn a_program_judges_by_the_result_and_undoes_what_got_worse() {
+    if !is_orc_jit_available() {
+        eprintln!("LLVM ORC unavailable; std_evolve test skipped");
+        return;
+    }
+    let dir = TestDir::new("judge");
+    let write = |name: &str, text: &str| std::fs::write(dir.0.join(name), text).unwrap();
+    write(
+        "manifest.json",
+        r#"{"schema":"iris-evolution-program/2","program_id":"twice","entrypoints":[{"gateway":"twice","symbol":"twice","abi":"json_v1"}]}"#,
+    );
+    write(
+        "scenarios.json",
+        r#"[{"name":"three","steps":[{"gateway":"twice","input":3,"expected":6}]}]"#,
+    );
+    write(
+        "judge.iris",
+        r#"bring std.json
+record World { n: i64, off: f64, done: bool }
+record Ask { gateway: str, input: str }
+def begin(seed: i64) -> World { World { n: seed % 1000 + 10, off: 0.0, done: false } }
+def observe(w: World) -> Ask { Ask { gateway: "twice", input: to_str(w.n) } }
+def number(text: &str) -> i64 { when parse_i64(json_query(text, "")) { some(n) => n, none => 0 } }
+def advance(w: World, reply: str) -> World {
+    World { n: w.n, off: abs((number(&reply) - 2 * w.n) to f64), done: true }
+}
+def done(w: World) -> bool { w.done }
+def cost(w: World) -> f64 { w.off }
+"#,
+    );
+    for (name, answer) in [
+        ("first.iris", "n"),
+        ("cheat.iris", "\"6\""),
+        ("honest.iris", "to_str(2 * number(n))"),
+    ] {
+        write(
+            name,
+            &format!(
+                "def number(text: str) -> i64 {{ when parse_i64(text) {{ some(n) => n, none => 0 }} }}\n\
+                 def twice(n: str) -> str effect alloc {{ {answer} }}\n\
+                 def test_program() -> i64 {{ 0 }}\n\
+                 def test_transaction_rollback() -> i64 {{ 0 }}\n"
+            ),
+        );
+    }
+    write(
+        "judged.iris",
+        r#"bring std.evolve
+
+def file(name: str) -> str { unwrap(file_read_all(env_get("PARTS") + "/" + name)) }
+
+def main() -> i64 {
+    val audit = env_get("AUDIT")
+    val host = unwrap(evolve_open(file("manifest.json"), file("first.iris"), "rules", file("scenarios.json"), audit))
+    assert(is_err(evolve_judge(&host, "def begin(seed: i64) -> i64 { seed }", 16)))
+    assert(is_err(evolve_judge(&host, file("judge.iris"), 0)))
+    assert(evolve_judge(&host, file("judge.iris"), 16) == ok(16))
+
+    val cheat = evolve_try(&host, file("cheat.iris"))
+    assert(!cheat.accepted && cheat.gate == "shadow_canary")
+    assert(is_some(find(cheat.detail, "tasks it had not seen")))
+
+    for _ in 0..10 { assert(evolve_report(&host, 1.0) == ok(false)) }
+    val honest = evolve_try(&host, file("honest.iris"))
+    println(honest.detail)
+    assert(honest.accepted && honest.generation == 2)
+    assert(evolve_ask(&host, "twice", "21") == ok("42"))
+
+    // In service it turns out worse, whatever the trials said.
+    var undone = 0
+    for _ in 0..12 {
+        if evolve_report(&host, 5.0) == ok(true) { undone += 1 }
+        if evolve_generation(&host) == 1 { break }
+    }
+    assert(undone == 1 && evolve_generation(&host) == 1)
+    assert(evolve_ask(&host, "twice", "21") == ok("21"))
+    assert(is_err(evolve_report(&host, -1.0)))
+    assert(is_ok(evolve_audit_count(audit)))
+    assert(evolve_close(&host) == 0)
+    println("judged")
+    0
+}
+"#,
+    );
+    let source = dir.0.join("judged.iris");
+    let native = dir.0.join(if cfg!(windows) {
+        "judged.exe"
+    } else {
+        "judged"
+    });
+    let built = Command::new(iris_bin())
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&native)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut interpreted = Command::new(iris_bin());
+    interpreted
+        .args(["--emit", "eval"])
+        .arg(&source)
+        .env("IRIS_FORCE_INTERP", "1");
+    let library = Path::new(iris_bin()).with_file_name(if cfg!(windows) {
+        "iris_evolve_host.dll"
+    } else if cfg!(target_os = "macos") {
+        "libiris_evolve_host.dylib"
+    } else {
+        "libiris_evolve_host.so"
+    });
+    let mut compiled = Command::new(&native);
+    compiled.env("IRIS_EVOLVE_LIB", library);
+    for (name, command) in [("interpreter", &mut interpreted), ("native", &mut compiled)] {
+        let audit = dir.0.join(format!("{name}.jsonl"));
+        let run = command
+            .env("PARTS", &dir.0)
+            .env("AUDIT", &audit)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("judged"),
+            "{name}:\n{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let log = std::fs::read_to_string(&audit).unwrap();
+        assert!(log.contains("the result got worse"), "{name}: {log}");
+    }
+}

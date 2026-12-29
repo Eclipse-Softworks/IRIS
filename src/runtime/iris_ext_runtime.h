@@ -960,6 +960,8 @@ int64_t iris_tcp_timeout_ms(int64_t conn, int64_t writing) {
 typedef int64_t (*iris_fn_ev_open_t)(const char *, const char *, const char *, const char *, const char *);
 typedef char *(*iris_fn_ev_call_t)(int64_t, const char *, const char *);
 typedef char *(*iris_fn_ev_propose_t)(int64_t, const char *);
+typedef char *(*iris_fn_ev_judge_t)(int64_t, const char *, int64_t);
+typedef char *(*iris_fn_ev_report_t)(int64_t, double);
 typedef char *(*iris_fn_ev_rollback_t)(int64_t);
 typedef int64_t (*iris_fn_ev_gen_t)(int64_t);
 typedef char *(*iris_fn_ev_audit_t)(const char *);
@@ -971,6 +973,8 @@ static struct {
   iris_fn_ev_open_t open;
   iris_fn_ev_call_t call;
   iris_fn_ev_propose_t propose;
+  iris_fn_ev_judge_t judge;
+  iris_fn_ev_report_t report;
   iris_fn_ev_rollback_t rollback;
   iris_fn_ev_gen_t generation;
   iris_fn_ev_audit_t audit_verify;
@@ -990,6 +994,8 @@ static int iris_load_evolve_host(void) {
   g_iris_evolve.open = (iris_fn_ev_open_t)iris_tls_sym(h, "iris_evolve_host_open");
   g_iris_evolve.call = (iris_fn_ev_call_t)iris_tls_sym(h, "iris_evolve_host_call");
   g_iris_evolve.propose = (iris_fn_ev_propose_t)iris_tls_sym(h, "iris_evolve_host_propose");
+  g_iris_evolve.judge = (iris_fn_ev_judge_t)iris_tls_sym(h, "iris_evolve_host_judge");
+  g_iris_evolve.report = (iris_fn_ev_report_t)iris_tls_sym(h, "iris_evolve_host_report");
   g_iris_evolve.rollback = (iris_fn_ev_rollback_t)iris_tls_sym(h, "iris_evolve_host_rollback");
   g_iris_evolve.generation = (iris_fn_ev_gen_t)iris_tls_sym(h, "iris_evolve_host_generation");
   g_iris_evolve.audit_verify = (iris_fn_ev_audit_t)iris_tls_sym(h, "iris_evolve_host_audit_verify");
@@ -997,6 +1003,7 @@ static int iris_load_evolve_host(void) {
   g_iris_evolve.free_str = (iris_fn_ev_free_t)iris_tls_sym(h, "iris_evolve_host_free_str");
 
   if (!g_iris_evolve.open || !g_iris_evolve.call || !g_iris_evolve.propose ||
+      !g_iris_evolve.judge || !g_iris_evolve.report ||
       !g_iris_evolve.rollback || !g_iris_evolve.generation ||
       !g_iris_evolve.audit_verify || !g_iris_evolve.close || !g_iris_evolve.free_str) {
     g_iris_evolve.state = -1;
@@ -1040,6 +1047,22 @@ char *iris_evolve_propose(int64_t handle, const char *candidate_source) {
       g_iris_evolve.propose(handle, candidate_source ? candidate_source : ""),
       "{\"promoted\":false,\"gate\":\"runtime\",\"detail\":\"evolve propose failed\"}");
 }
+char *iris_evolve_judge(int64_t handle, const char *judge_source, int64_t trials) {
+  if (!iris_load_evolve_host()) {
+    return xstrdup("{\"ok\":false,\"error\":\"std.evolve host library unavailable\"}");
+  }
+  return iris_evolve_take_cstr(
+      g_iris_evolve.judge(handle, judge_source ? judge_source : "", trials),
+      "{\"ok\":false,\"error\":\"evolve judge failed\"}");
+}
+char *iris_evolve_report(int64_t handle, double cost) {
+  if (!iris_load_evolve_host()) {
+    return xstrdup("{\"ok\":false,\"error\":\"std.evolve host library unavailable\"}");
+  }
+  return iris_evolve_take_cstr(
+      g_iris_evolve.report(handle, cost),
+      "{\"ok\":false,\"error\":\"evolve report failed\"}");
+}
 char *iris_evolve_rollback(int64_t handle) {
   if (!iris_load_evolve_host()) {
     return xstrdup("{\"rolled_back\":false,\"error\":\"std.evolve host library unavailable\"}");
@@ -1081,6 +1104,14 @@ char *iris_evolve_call(int64_t handle, const char *gateway, const char *input_js
 char *iris_evolve_propose(int64_t handle, const char *candidate_source) {
   (void)handle; (void)candidate_source;
   return xstrdup("{\"promoted\":false,\"gate\":\"host_required\",\"detail\":\"std.evolve requires the IRIS host runtime or iris evolve-serve\"}");
+}
+char *iris_evolve_judge(int64_t handle, const char *judge_source, int64_t trials) {
+  (void)handle; (void)judge_source; (void)trials;
+  return xstrdup("{\"ok\":false,\"error\":\"std.evolve requires the IRIS host runtime or iris evolve-serve\"}");
+}
+char *iris_evolve_report(int64_t handle, double cost) {
+  (void)handle; (void)cost;
+  return xstrdup("{\"ok\":false,\"error\":\"std.evolve requires the IRIS host runtime or iris evolve-serve\"}");
 }
 char *iris_evolve_rollback(int64_t handle) {
   (void)handle;

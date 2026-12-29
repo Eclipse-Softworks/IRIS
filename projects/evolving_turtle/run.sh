@@ -8,7 +8,7 @@
 # Starts turtlesim (headless when there is no display), runs `iris
 # evolve-live` with turtle1 as the plant over ROS 2, and stops turtlesim. Exits
 # non-zero unless the run shows the expected story: the allocating candidate
-# refused, the unclamped one promoted then rolled back, the saturated one
+# refused, the unclamped one refused in a fresh trial, the saturated one
 # promoted, and the audit chain verified.
 #
 # Environment: IRIS (default: target/release or target/debug iris in this
@@ -49,6 +49,7 @@ log="$(mktemp)"
 
 "$iris" evolve-live \
   --plant "$here/ros2_plant.iris" \
+  --model "$here/model.iris" \
   --baseline "$here/baseline.iris" \
   --candidate "$here/candidates/with_history.iris" \
   --candidate "$here/candidates/lqr_unclamped.iris" \
@@ -59,12 +60,12 @@ log="$(mktemp)"
   --min-output=-2 --max-output 2 --setpoints 2,8,3,6 --hold 6 --dt 0.032 --offer-every 4 \
   --require-allocation-free 2>&1 | tee "$log"
 
-for line in "rejected        with_history" "promoted        lqr_unclamped" \
-            "rolled back     generation 2" "promoted        lqr_saturated" "audit chain verified"; do
+for line in "rejected        with_history" "rejected        lqr_unclamped" \
+            "promoted        lqr_saturated" "audit chain verified"; do
   if ! grep -qF "$line" "$log"; then
     echo "the run did not show: $line" >&2
     exit 1
   fi
 done
 echo
-echo "evolving turtle: refused, promoted, rolled back, promoted, audit verified"
+echo "evolving turtle: refused, refused in a trial, promoted, audit verified"

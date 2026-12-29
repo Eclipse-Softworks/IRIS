@@ -478,6 +478,7 @@ fn run() {
             bound,
             require_allocation_free,
             validate,
+            judging,
             audit_trust,
         }) => {
             if let Some(manifest) = manifest {
@@ -503,6 +504,7 @@ fn run() {
                     audit_trust: &audit_trust,
                     min_output: min_output.as_deref(),
                     max_output: max_output.as_deref(),
+                    judging: &judging,
                 });
                 return;
             }
@@ -567,6 +569,7 @@ fn run() {
                 audit: &audit,
                 audit_head: &audit_head,
                 audit_trust: &audit_trust,
+                judging: &judging,
                 bounds,
                 policy: iris::evolution::EvolutionPolicy {
                     abi: policy_abi,
@@ -644,6 +647,7 @@ fn run() {
             min_output,
             max_output,
             abi,
+            judging,
             audit_trust,
         }) => {
             let policy_abi = match parse_policy_abi(&abi) {
@@ -867,6 +871,7 @@ fn run() {
                     audit: &audit,
                     audit_head: &audit_head,
                     audit_trust: &audit_trust,
+                    judging: &judging,
                     bounds,
                     policy: iris::evolution::EvolutionPolicy {
                         abi: policy_abi,
@@ -1773,6 +1778,22 @@ struct ProgramPromotion<'a> {
     audit_trust: &'a iris::cli::AuditTrustArgs,
     min_output: Option<&'a str>,
     max_output: Option<&'a str>,
+    judging: &'a iris::cli::JudgeArgs,
+}
+
+/// The judge of a request. Says so when there is none, because then a
+/// candidate that learned the given cases by heart passes the gates.
+fn load_judge(judging: &iris::cli::JudgeArgs) -> Option<iris::evolution::judge::Judge> {
+    let judge = judging.load().unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        process::exit(1);
+    });
+    if judge.is_none() {
+        eprintln!(
+            "note: no --judge, so the candidate is known only by the given cases, which it can have learned by heart"
+        );
+    }
+    judge
 }
 
 /// Promote a whole program through the seven gates, handing over the
@@ -1818,8 +1839,13 @@ fn promote_program(request: ProgramPromotion) {
     if !request.tests.is_empty() {
         policy.required_tests = request.tests;
     }
-    let coordinator =
+    let mut coordinator =
         ProgramCoordinator::new(policy, manifest).unwrap_or_else(|error| fail(error.to_string()));
+    if let Some(judge) = load_judge(request.judging) {
+        coordinator
+            .set_judge(std::sync::Arc::new(judge))
+            .unwrap_or_else(|error| fail(error.to_string()));
+    }
     coordinator
         .install_baseline(baseline)
         .unwrap_or_else(|error| fail(format!("baseline activation: {error}")));
@@ -1893,6 +1919,7 @@ struct GovernedPromotion<'a> {
     audit: &'a std::path::Path,
     audit_head: &'a std::path::Path,
     audit_trust: &'a iris::cli::AuditTrustArgs,
+    judging: &'a iris::cli::JudgeArgs,
     bounds: OutputBounds,
     policy: iris::evolution::EvolutionPolicy,
 }
@@ -1910,6 +1937,7 @@ fn promote_governed(request: GovernedPromotion) {
         audit,
         audit_head,
         audit_trust,
+        judging,
         bounds,
         policy,
     } = request;
@@ -1944,8 +1972,12 @@ fn promote_governed(request: GovernedPromotion) {
         source: constitution_source,
         expected_sha256: constitution_sha256,
     };
+    let judge = load_judge(judging);
     let coordinator = match iris::evolution::EvolutionCoordinator::new(policy) {
-        Ok(coordinator) => coordinator,
+        Ok(coordinator) => match judge {
+            Some(judge) => coordinator.with_judge(judge),
+            None => coordinator,
+        },
         Err(error) => {
             eprintln!("error: {error}");
             process::exit(1);
@@ -2205,6 +2237,7 @@ fn run_evolve_serve(args: iris::cli::EvolveServeArgs) {
                 window_size: 32,
                 max_consecutive_traps: args.watchdog_max_traps,
             },
+            judge: load_judge(&args.judging).map(std::sync::Arc::new),
             live_sandbox: args
                 .live_sandbox
                 .then(iris::sandbox::ResourceLimits::default),
@@ -2275,6 +2308,10 @@ fn run_evolve_live(args: iris::cli::EvolveLiveArgs) {
         .unwrap_or_else(|e| fail(&format!("plant '{}'", args.plant.display()), &e));
     let baseline = iris::evolution::compile_candidate_file(&args.baseline)
         .unwrap_or_else(|e| fail(&format!("baseline '{}'", args.baseline.display()), &e));
+    let model = args.model.as_ref().map(|path| {
+        iris::compile_file_to_module(path)
+            .unwrap_or_else(|e| fail(&format!("model '{}'", path.display()), &e))
+    });
     let candidates = args
         .candidates
         .iter()
@@ -2334,6 +2371,10 @@ fn run_evolve_live(args: iris::cli::EvolveLiveArgs) {
             ..iris::evolution::EvolutionPolicy::default()
         },
         realtime: args.realtime,
+        model,
+        trials: args.trials,
+        trial_seed: args.trial_seed,
+        watch_result: !args.no_result_watch,
     };
     println!(
         "evolve-live: {} setpoints held {} s each, dt {} s, actuator rating [{}, {}]",

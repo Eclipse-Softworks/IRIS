@@ -1,7 +1,7 @@
 // The LQR-optimal law from reference.iris, unsaturated. It matches the canary
 // exactly -- near the operating point it never needs more than ~5 N -- but a
 // large setpoint change asks for far more than the +/-10 N rating, and the
-// field check rolls it back.
+// fresh trials refuse it.
 def policy(error: f64, velocity: f64) -> f64 effect pure {
     return 4.340176623413436 * error - 3.4653432951749576 * velocity
 }

@@ -10,7 +10,9 @@
 //! checks (optionally including that proof), repeatable tests, a
 //! transactional rollback probe, a pinned trusted constitution, a shadow
 //! canary comparison, and an activation check before they become the active
-//! generation.
+//! generation. With a [`judge::Judge`], the shadow canary also makes the
+//! candidate solve fresh tasks that nobody could know before, and compares the
+//! results with those of the running version.
 
 pub mod artifact;
 pub mod audit;
@@ -21,7 +23,9 @@ pub mod ffi;
 pub mod fitness;
 pub mod float_search;
 pub mod genome;
+pub mod host;
 pub mod http2;
+pub mod judge;
 pub mod live;
 pub mod live_worker;
 pub mod manifest;
@@ -33,6 +37,7 @@ pub mod serve;
 mod state_text;
 pub mod tls;
 pub mod unrestricted;
+pub mod watch;
 
 pub use daemon::{run_service_daemon, DaemonConfig};
 pub use fitness::{FitnessConfig, FitnessEvaluator, FitnessScore, WeightedCanaryCase};
@@ -50,6 +55,7 @@ pub use mutation::{
 };
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -62,6 +68,7 @@ use crate::ir::module::IrModule;
 use crate::ir::types::{DType, IrType};
 
 use audit::{EvolutionAuditLog, EvolutionEvent, EvolutionEventKind};
+use judge::{FreshTrials, Judge, PolicyTrials};
 use native::NativeObservations;
 
 pub const EVOLUTION_POLICY_SCHEMA: &str = "iris-evolution-policy/1";
@@ -524,6 +531,8 @@ pub struct PromotionReceipt {
     pub policy_hash: String,
     pub resources: ResourceUsage,
     pub canary: CanaryMetrics,
+    /// The fresh trials, when the coordinator has a judge.
+    pub fresh: Option<FreshTrials>,
     pub gates: Vec<GateEvidence>,
 }
 
@@ -588,6 +597,7 @@ pub fn compile_candidate_file(path: &std::path::Path) -> Result<IrModule, Evolut
 pub struct EvolutionCoordinator {
     swaps: HotSwapEngine,
     policy: EvolutionPolicy,
+    trials: Option<Arc<dyn PolicyTrials>>,
 }
 
 impl EvolutionCoordinator {
@@ -603,7 +613,22 @@ impl EvolutionCoordinator {
         Ok(Self {
             swaps: HotSwapEngine::with_config(config),
             policy,
+            trials: None,
         })
+    }
+
+    /// Make every candidate also solve fresh tasks from `judge`, and do better
+    /// than the running version. Without a judge the gates know the candidate
+    /// only by the given cases, which it can have learned by heart.
+    #[must_use]
+    pub fn with_judge(self, judge: Judge) -> Self {
+        self.with_trials(Arc::new(judge))
+    }
+
+    #[must_use]
+    fn with_trials(mut self, trials: Arc<dyn PolicyTrials>) -> Self {
+        self.trials = Some(trials);
+        self
     }
 
     pub fn hot_swap(&self) -> &HotSwapEngine {
@@ -1022,6 +1047,29 @@ impl EvolutionCoordinator {
             );
             return Err(error);
         }
+        let fresh = match &self.trials {
+            None => None,
+            Some(trials) => Some(
+                judge::try_policy(
+                    trials.as_ref(),
+                    &self.policy,
+                    &baseline,
+                    module,
+                    constitution_allows,
+                )
+                .map_err(|(error, seed)| {
+                    // Only the audit log learns which tasks they were.
+                    record_failed_gate(
+                        audit.as_deref_mut(),
+                        &candidate_hash,
+                        &policy_hash,
+                        EvolutionGate::ShadowCanary,
+                        &format!("{error} (trial seed {seed})"),
+                    );
+                    error
+                })?,
+            ),
+        };
         pass_gate(
             &mut gates,
             audit.as_deref_mut(),
@@ -1029,13 +1077,14 @@ impl EvolutionCoordinator {
             &policy_hash,
             EvolutionGate::ShadowCanary,
             &format!(
-                "exact {}/{} vs baseline {}/{}; absolute error {} vs {}",
+                "exact {}/{} vs baseline {}/{}; absolute error {} vs {}{}",
                 canary.candidate_exact,
                 canary.cases,
                 canary.baseline_exact,
                 canary.cases,
                 canary.candidate_absolute_error,
-                canary.baseline_absolute_error
+                canary.baseline_absolute_error,
+                fresh_evidence(fresh.as_ref())
             ),
         )?;
 
@@ -1104,6 +1153,7 @@ impl EvolutionCoordinator {
             policy_hash,
             resources,
             canary,
+            fresh,
             gates,
         })
     }
@@ -1206,6 +1256,28 @@ impl EvolutionCoordinator {
         if allowed {
             return Ok(false);
         }
+        self.roll_back_recorded(receipt, None, audit)?;
+        Ok(true)
+    }
+
+    /// Undo a promotion because its result turned out worse, for a `reason`
+    /// that goes into the audit log. Fails when that generation is no longer
+    /// the active one. Returns the generation that runs again.
+    pub fn roll_back_for_result(
+        &self,
+        receipt: &PromotionReceipt,
+        reason: &str,
+        audit: Option<&mut EvolutionAuditLog>,
+    ) -> Result<u64, EvolutionError> {
+        self.roll_back_recorded(receipt, Some(reason), audit)
+    }
+
+    fn roll_back_recorded(
+        &self,
+        receipt: &PromotionReceipt,
+        reason: Option<&str>,
+        audit: Option<&mut EvolutionAuditLog>,
+    ) -> Result<u64, EvolutionError> {
         let rollback = self
             .swaps
             .rollback_generation(&self.policy.function, receipt.swap.generation)?;
@@ -1214,6 +1286,9 @@ impl EvolutionCoordinator {
             "active_generation".to_owned(),
             rollback.generation.to_string(),
         );
+        if let Some(reason) = reason {
+            evidence.insert("reason".to_owned(), reason.to_owned());
+        }
         append_event(
             audit,
             EvolutionEventKind::RolledBack,
@@ -1223,7 +1298,7 @@ impl EvolutionCoordinator {
             &receipt.policy_hash,
             evidence,
         )?;
-        Ok(true)
+        Ok(rollback.generation)
     }
 }
 
@@ -1307,9 +1382,26 @@ fn validation_roots(policy: &EvolutionPolicy) -> Vec<String> {
     roots
 }
 
+/// What the fresh trials add to the evidence of the shadow canary.
+fn fresh_evidence(fresh: Option<&FreshTrials>) -> String {
+    fresh.map_or_else(
+        || "; no fresh trials".to_owned(),
+        |fresh| format!("; {fresh} (trial seed {})", fresh.seed),
+    )
+}
+
 fn validate_reachable_safe_subset(
     module: &IrModule,
     roots: &[String],
+) -> Result<(), EvolutionError> {
+    validate_reachable_subset(module, roots, &[])
+}
+
+/// The safe subset, and the external functions in `externs`.
+fn validate_reachable_subset(
+    module: &IrModule,
+    roots: &[String],
+    externs: &[&str],
 ) -> Result<(), EvolutionError> {
     let mut queue = VecDeque::from(roots.to_vec());
     let mut visited = HashSet::new();
@@ -1329,6 +1421,10 @@ fn validate_reachable_safe_subset(
                     if module.function_by_name(callee).is_some() {
                         queue.push_back(callee.clone());
                     }
+                }
+                if matches!(instruction, IrInstr::CallExtern { name, .. } if externs.contains(&name.as_str()))
+                {
+                    continue;
                 }
                 if let Some(reason) = forbidden_reason(instruction) {
                     return Err(EvolutionError::Gate {

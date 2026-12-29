@@ -1,0 +1,10 @@
+// What turtlesim does to turtle1, computed: it moves at exactly the speed it is
+// told. `iris evolve-live` uses this copy for what must not move the robot: the
+// fresh trials of each candidate, and the controller that was replaced, which
+// goes on driving beside the new one.
+pub record PlantInput { position: f64, velocity: f64, force: f64, dt: f64 }
+pub record PlantState { position: f64, velocity: f64 }
+
+pub def plant(s: PlantInput) -> PlantState {
+    PlantState { position: s.position + s.force * s.dt, velocity: s.force }
+}

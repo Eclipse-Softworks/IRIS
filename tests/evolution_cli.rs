@@ -570,3 +570,70 @@ fn evolve_promotes_a_whole_program_with_its_state() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `--judge`: the honest candidate passes with its fresh trials in the
+/// evidence, and one that learned `cases.json` by heart does not.
+#[test]
+fn evolve_command_with_a_judge_refuses_a_candidate_that_learned_the_cases() {
+    if !is_orc_jit_available() {
+        eprintln!("LLVM ORC is unavailable; evolve judge test skipped");
+        return;
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let lab = root.join("projects/autonomous_evolution_lab");
+    let dir = std::env::temp_dir().join(format!("iris_evolve_judge_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cheat = dir.join("cheat.iris");
+    std::fs::write(
+        &cheat,
+        "def policy(input: i64) -> i64 {
+    when input { -3 => -9, 1 => 3, 4 => 12, 9 => 27, _ => 0 }
+}
+def test_policy() -> i64 { 0 }
+def test_transaction_rollback() -> i64 { 0 }
+",
+    )
+    .unwrap();
+    let constitution = lab.join("constitution.txt");
+    let hash = sha256_hex(&std::fs::read(&constitution).unwrap());
+    let evolve = |name: &str, candidate: &std::path::Path, extra: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_iris"))
+            .arg("evolve")
+            .arg("--baseline")
+            .arg(lab.join("baseline.iris"))
+            .arg("--candidate")
+            .arg(candidate)
+            .arg("--cases")
+            .arg(lab.join("cases.json"))
+            .arg("--constitution")
+            .arg(&constitution)
+            .args(["--constitution-sha256", &hash, "--validate", "interpreter"])
+            .arg("--audit")
+            .arg(dir.join(format!("{name}.jsonl")))
+            .arg("--audit-head")
+            .arg(dir.join(format!("{name}.head.json")))
+            .args(extra)
+            .output()
+            .unwrap();
+        let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&output.stderr));
+        (output.status.success(), said)
+    };
+    let judge = lab.join("judge.iris");
+    let judge = judge.to_str().unwrap();
+
+    let (passed, said) = evolve("alone", &cheat, &[]);
+    assert!(passed && said.contains("note: no --judge"), "{said}");
+    let (passed, said) = evolve("cheat", &cheat, &["--judge", judge]);
+    assert!(!passed && said.contains("tasks it had not seen"), "{said}");
+    let honest = lab.join("candidate.iris");
+    let (passed, said) = evolve("honest", &honest, &["--judge", judge, "--trials", "5"]);
+    assert!(
+        passed && said.contains("5 fresh trials") && !said.contains("no --judge"),
+        "{said}"
+    );
+    let (passed, said) = evolve("hash", &honest, &["--judge", judge, "--judge-sha256", "00"]);
+    assert!(!passed && said.contains("hash mismatch"), "{said}");
+    let _ = std::fs::remove_dir_all(dir);
+}

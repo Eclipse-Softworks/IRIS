@@ -71,7 +71,13 @@ fn controller_is_replaced_rejected_and_rolled_back_while_the_cart_runs() {
         return;
     }
     let p = project();
-    let candidates: Vec<String> = ["pd_with_history", "lqr_unclamped", "lqr_saturated"]
+    let names = [
+        "lqr_with_gap",
+        "pd_with_history",
+        "lqr_unclamped",
+        "lqr_saturated",
+    ];
+    let candidates: Vec<String> = names
         .iter()
         .flat_map(|name| {
             [
@@ -82,7 +88,12 @@ fn controller_is_replaced_rejected_and_rolled_back_while_the_cart_runs() {
             ]
         })
         .collect();
-    let args: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    // Known tasks, so that the law with the gap passes in every run.
+    let args: Vec<&str> = candidates
+        .iter()
+        .map(String::as_str)
+        .chain(["--trial-seed", "1"])
+        .collect();
     let (out, dir) = run("schedule", &args);
 
     let line = |needle: &str| {
@@ -96,14 +107,21 @@ fn controller_is_replaced_rejected_and_rolled_back_while_the_cart_runs() {
         line("rejected        pd_with_history").contains("allocation-free proof failed"),
         "{out}"
     );
-    // The unsaturated optimal law passes every gate, then breaks the rating
-    // at the 5 m step and is rolled back in the same step.
+    // The law with a gap is good in every trial. In service it stops four
+    // metres from the target, falls behind the law it replaced, and is undone.
     assert!(
-        line("promoted        lqr_unclamped").contains("generation 2 after 7/7 gates"),
+        line("promoted        lqr_with_gap").contains("better in 16, worse in 0"),
         "{out}"
     );
+    let undone = line("rolled back     generation 2");
     assert!(
-        line("rolled back     generation 2").contains("generation 1 restored"),
+        undone.contains("the result got worse") && undone.contains("generation 1 restored"),
+        "{out}"
+    );
+    // The unsaturated optimal law matches every given case, but a fresh task
+    // asks for more than the rating. It never drives.
+    assert!(
+        line("rejected        lqr_unclamped").contains("constitution rejected an answer in fresh"),
         "{out}"
     );
     // The saturated law holds to the end.
@@ -112,7 +130,7 @@ fn controller_is_replaced_rejected_and_rolled_back_while_the_cart_runs() {
         "{out}"
     );
     assert!(
-        out.contains("2 promoted, 1 rejected, 1 rolled back; active generation 3"),
+        out.contains("2 promoted, 2 rejected, 1 rolled back; active generation 3"),
         "{out}"
     );
     // Once generation 3 drives, every later step settles.
@@ -135,7 +153,11 @@ fn controller_is_replaced_rejected_and_rolled_back_while_the_cart_runs() {
             .count(),
         2
     );
-    assert!(kinds.contains(&EvolutionEventKind::RolledBack), "{kinds:?}");
+    let undone = records
+        .iter()
+        .find(|r| r.event.kind == EvolutionEventKind::RolledBack)
+        .unwrap_or_else(|| panic!("{kinds:?}"));
+    assert!(undone.event.evidence["reason"].contains("the result got worse"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -155,17 +177,20 @@ fn a_search_beside_the_loop_rediscovers_the_optimal_law() {
         found.contains("4.3401766") && found.contains("3.465343"),
         "{found}"
     );
+    // The search fitted the law near the operating point, unsaturated: a fresh
+    // task asks for more than the rating. The same law within the rating passes.
     assert!(
-        out.contains("promoted        searched: generation 2 after 7/7 gates"),
+        out.contains("[t=   4.00s] rejected        searched:"),
         "{out}"
     );
-    // The search fitted the law near the operating point, unsaturated: the
-    // 5 m step at t = 8 s asks for more than the rating, and it is rolled back.
-    let rollback = out
-        .lines()
-        .find(|l| l.contains("rolled back     generation 2"))
-        .unwrap_or_else(|| panic!("no rollback in:\n{out}"));
-    assert!(rollback.contains("[t=   8.00s]"), "{rollback}");
+    assert!(
+        out.contains("[t=   8.00s] promoted        searched_bounded: generation 2 after 7/7 gates"),
+        "{out}"
+    );
+    assert!(
+        out.contains("1 promoted, 1 rejected, 0 rolled back; active generation 2"),
+        "{out}"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -219,4 +244,54 @@ fn held_out_cases_reject_the_raw_fit_and_admit_the_bounded_variant() {
         .get("detail")
         .is_some_and(|s| s.contains("accepted 12 cases"))));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A law that knows the given cases by heart and pushes to one side elsewhere.
+#[test]
+fn a_law_that_learned_the_cases_by_heart_never_drives() {
+    if !is_orc_jit_available() {
+        eprintln!("LLVM ORC is unavailable; evolve-live test skipped");
+        return;
+    }
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(project().join("cases.json")).unwrap()).unwrap();
+    let number = |v: &serde_json::Value| format!("{:?}", v.as_f64().unwrap());
+    let known: String = cases
+        .iter()
+        .map(|case| {
+            format!(
+                "    if error == {} && velocity == {} {{ return {} }}\n",
+                number(&case["inputs"][0]),
+                number(&case["inputs"][1]),
+                number(&case["expected"])
+            )
+        })
+        .collect();
+    let file = std::env::temp_dir().join(format!("iris_by_heart_{}.iris", std::process::id()));
+    std::fs::write(
+        &file,
+        format!(
+            "def policy(error: f64, velocity: f64) -> f64 effect pure {{\n{known}    -5.0\n}}\n\
+             def test_policy() -> i64 {{ 0 }}\n\
+             def test_transaction_rollback() -> i64 {{ 0 }}\n"
+        ),
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let (out, dir) = run("by_heart", &["--candidate", path]);
+    assert!(out.contains("tasks it had not seen"), "{out}");
+    assert!(
+        out.contains("0 promoted, 1 rejected, 0 rolled back; active generation 1"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Without the trials it gets in, and the watch on the result undoes it.
+    let (out, dir) = run("by_heart_watched", &["--candidate", path, "--trials", "0"]);
+    assert!(
+        out.contains("the result got worse") && out.contains("1 rolled back; active generation 1"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_file(file);
 }

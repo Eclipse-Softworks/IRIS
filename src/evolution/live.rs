@@ -13,21 +13,33 @@
 //! restored controller. Every promotion, rejection and rollback lands in the
 //! hash-chained audit log.
 //!
+//! The result counts, not only the answers. As part of the shadow canary each
+//! candidate drives a copy of the plant from fresh random starts to fresh
+//! random targets, and must get there better than the running controller.
+//! After a swap the replaced controller goes on driving such a copy, and when
+//! the real one falls clearly behind it, the swap is undone. Both need a plant
+//! that only computes. For one that acts on the outside world, such as a
+//! robot, give a model of it in [`LiveConfig::model`].
+//!
 //! The plant is trusted host code: it is compiled and run, not gated.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::codegen::llvm_orc::{OrcJitEngine, RecordField};
+use crate::codegen::hot_swap::HotSwapLease;
+use crate::codegen::llvm_orc::{OrcJitEngine, OrcJitModule, RecordField};
 use crate::ir::module::IrModule;
 use crate::ir::types::{DType, IrType};
 
 use super::audit::EvolutionAuditLog;
 use super::float_search::{self, FloatSearchConfig};
+use super::judge::{Act, PolicyTrials};
+use super::watch::Race;
 use super::{
-    compile_candidate, ControlCanaryCase, EvolutionCoordinator, EvolutionError, EvolutionPolicy,
-    PolicyAbi, PromotionReceipt, TrustedConstitution,
+    compile_candidate, validate_reachable_safe_subset, ControlCanaryCase, EvolutionCoordinator,
+    EvolutionError, EvolutionPolicy, PolicyAbi, PolicyInput, PolicyOutput, PromotionReceipt,
+    TrustedConstitution,
 };
 
 /// Field names the plant's input and output records must have, in order.
@@ -57,6 +69,16 @@ pub struct LiveConfig {
     pub policy: EvolutionPolicy,
     /// Pace the loop to the wall clock (one `dt` per `dt`).
     pub realtime: bool,
+    /// A model of the plant that only computes, for the fresh trials and the
+    /// watch after a swap. Not needed when the plant itself only computes.
+    pub model: Option<IrModule>,
+    /// Fresh trials for each candidate; 0 for none.
+    pub trials: usize,
+    /// Repeats the tasks of an earlier run. Leave it out in service: known
+    /// tasks can be learned by heart.
+    pub trial_seed: Option<u64>,
+    /// Undo a swap when the replaced controller would have done clearly better.
+    pub watch_result: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +193,127 @@ fn as_f64(field: &RecordField) -> f64 {
     }
 }
 
+/// One step of a plant: the new position and velocity.
+fn step_plant(
+    plant: &OrcJitModule,
+    (x, v): (f64, f64),
+    force: f64,
+    dt: f64,
+) -> Result<(f64, f64), EvolutionError> {
+    let next = plant
+        .call_record("plant", &[x, v, force, dt].map(RecordField::F64))
+        .map_err(|e| EvolutionError::Runtime(format!("plant: {e}")))?;
+    Ok((as_f64(&next[0]), as_f64(&next[1])))
+}
+
+/// What the actuator does with a command: it cannot go past its rating.
+fn actuator(force: f64, low: f64, high: f64) -> f64 {
+    if force.is_finite() {
+        force.clamp(low, high)
+    } else {
+        0.0
+    }
+}
+
+/// Fresh tasks on a copy of the plant: from a random place and speed to a
+/// random target. The cost is the mean distance from the target.
+struct PlantTrials {
+    plant: Arc<OrcJitModule>,
+    /// Where the track is used.
+    from: f64,
+    span: f64,
+    speed: f64,
+    steps: usize,
+    dt: f64,
+    low: f64,
+    high: f64,
+    trials: usize,
+    seed: Option<u64>,
+    /// The distance at each step of every run since the last `clear`.
+    traces: Mutex<Vec<Vec<f64>>>,
+}
+
+impl PlantTrials {
+    fn traces(&self) -> std::sync::MutexGuard<'_, Vec<Vec<f64>>> {
+        self.traces.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn new_race(&self, limit: f64) -> Race {
+        Race::new(0.01 * self.span, limit)
+    }
+
+    /// The race for a candidate that has just passed. It may fall behind for a
+    /// while, as in its trials. Twice as far as there is too far: at least a
+    /// twentieth and at most a quarter of the track for a whole hold time.
+    fn race_after_trials(&self) -> Race {
+        let most = self
+            .traces()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[old, new]| {
+                let mut race = self.new_race(f64::INFINITY);
+                for (old, new) in old.iter().zip(new) {
+                    race.step(*old, *new);
+                }
+                race.most()
+            })
+            .fold(0.0, f64::max);
+        let whole = self.span * self.steps as f64;
+        self.new_race((2.0 * most).clamp(0.05 * whole, 0.25 * whole))
+    }
+}
+
+impl PolicyTrials for PlantTrials {
+    fn trials(&self) -> usize {
+        self.trials
+    }
+
+    fn fixed_seed(&self) -> Option<u64> {
+        self.seed
+    }
+
+    fn check(&self, _: &IrModule, _: &EvolutionPolicy) -> Result<(), EvolutionError> {
+        Ok(())
+    }
+
+    fn run(&self, seed: i64, act: &mut Act) -> Result<f64, EvolutionError> {
+        let mut drawn = 0;
+        // A number from 0 to 1.
+        let mut random = || {
+            drawn += 1;
+            super::judge::trial_seed(seed as u64, drawn) as f64 / i64::MAX as f64
+        };
+        let target = self.from + self.span * random();
+        let mut state = loop {
+            let x = self.from + self.span * random();
+            if (target - x).abs() >= 0.1 * self.span {
+                break (x, self.speed * (2.0 * random() - 1.0));
+            }
+        };
+        let mut trace = Vec::with_capacity(self.steps);
+        for _ in 0..self.steps {
+            let answer = act(&PolicyInput::F64(vec![target - state.0, state.1]))?;
+            let PolicyOutput::F64(force) = answer else {
+                return Err(EvolutionError::Runtime("the policy gave no f64".into()));
+            };
+            let force = actuator(force, self.low, self.high);
+            state = step_plant(&self.plant, state, force, self.dt)?;
+            trace.push((target - state.0).abs());
+        }
+        let cost = trace.iter().sum::<f64>() / self.steps as f64;
+        self.traces().push(trace);
+        Ok(cost)
+    }
+}
+
+/// The replaced controller, driving a copy of the plant beside the real one.
+struct Shadow {
+    controller: HotSwapLease,
+    state: (f64, f64),
+    race: Race,
+}
+
 /// Runs the loop to the end of the setpoint schedule, reporting each event to
 /// `on_event` as it happens.
 pub fn run_live(
@@ -270,12 +413,58 @@ fn run_loop(
         ));
     }
     check_plant(&config.plant)?;
-    let engine = OrcJitEngine::new().map_err(|e| EvolutionError::Runtime(e.to_string()))?;
-    let plant = engine
-        .load_module(&config.plant)
-        .map_err(|e| EvolutionError::Runtime(format!("plant: {e}")))?;
+    // Each in an engine of its own: the plant and its model have the same names.
+    let load = |module: &IrModule| {
+        OrcJitEngine::new()
+            .and_then(|engine| engine.load_module(module))
+            .map(Arc::new)
+            .map_err(|e| EvolutionError::Runtime(format!("plant: {e}")))
+    };
+    let plant = load(&config.plant)?;
+    // Trials must not move a real machine, and must not depend on what an
+    // earlier one left behind.
+    let only_computes = |module: &IrModule| {
+        module.state_vars().is_empty()
+            && validate_reachable_safe_subset(module, &["plant".to_owned()]).is_ok()
+    };
+    let copy = match &config.model {
+        Some(model) => {
+            check_plant(model)?;
+            if !only_computes(model) {
+                return Err(invalid(
+                    "the model of the plant must only compute: no input or output, and no top-level `var`",
+                ));
+            }
+            Some(load(model)?)
+        }
+        None => only_computes(&config.plant).then(|| Arc::clone(&plant)),
+    };
+    let steps_per_segment = ((config.hold_seconds / config.dt).round() as usize).max(1);
+    let places = || config.setpoints.iter().copied().chain([0.0]);
+    let from = places().fold(f64::INFINITY, f64::min);
+    let span = places().fold(f64::NEG_INFINITY, f64::max) - from;
+    let span = if span > 0.0 { span } else { 1.0 };
+    let trials = copy.map(|plant| {
+        Arc::new(PlantTrials {
+            plant,
+            from,
+            span,
+            speed: span / config.hold_seconds,
+            steps: steps_per_segment,
+            dt: config.dt,
+            low: config.output_low,
+            high: config.output_high,
+            trials: config.trials,
+            seed: config.trial_seed,
+            traces: Mutex::new(Vec::new()),
+        })
+    });
 
-    let coordinator = EvolutionCoordinator::with_hot_swap_config(config.policy.clone(), hot_swap)?;
+    let mut coordinator =
+        EvolutionCoordinator::with_hot_swap_config(config.policy.clone(), hot_swap)?;
+    if let Some(trials) = trials.as_ref().filter(|trials| trials.trials > 0) {
+        coordinator = coordinator.with_trials(Arc::clone(trials) as Arc<dyn PolicyTrials>);
+    }
     let function = config.policy.function.clone();
     let (low, high) = (config.output_low, config.output_high);
     let within = move |_: &[f64], force: f64| force >= low && force <= high;
@@ -293,7 +482,14 @@ fn run_loop(
             time: 0.0,
             kind: LiveEventKind::Installed,
             subject: format!("generation {}", installed.generation),
-            detail: "baseline controller".into(),
+            detail: match &trials {
+                None => "baseline controller; no fresh trials and no watch on the result, because the plant acts on the outside world: give a model of it".into(),
+                Some(trials) => format!(
+                    "baseline controller; {} fresh trials for each candidate, result {}watched after a swap",
+                    trials.trials,
+                    if config.watch_result { "" } else { "not " }
+                ),
+            },
         },
     );
 
@@ -324,11 +520,12 @@ fn run_loop(
                         detail.push_str(&format!(
                             "; {validation_count} held-out cases; raw and bounded variants"
                         ));
-                        sources.push((
-                            "searched_bounded".to_owned(),
-                            result.best.bounded_source(&function, 2, low, high),
-                        ));
                     }
+                    // The same law, kept within the actuator's rating.
+                    sources.push((
+                        "searched_bounded".to_owned(),
+                        result.best.bounded_source(&function, 2, low, high),
+                    ));
                     (sources, detail)
                 })
                 .map_err(|e| e.to_string());
@@ -340,7 +537,8 @@ fn run_loop(
     let mut next_offer = config.offer_every;
     let mut current: Option<PromotionReceipt> = None;
 
-    let steps_per_segment = (config.hold_seconds / config.dt).round() as usize;
+    let mut shadow: Option<Shadow> = None;
+
     let total_steps = steps_per_segment * config.setpoints.len();
     let (mut x, mut v) = (0.0f64, 0.0f64);
     let mut segments = Vec::new();
@@ -420,6 +618,13 @@ fn run_loop(
                         detail: format!("{} bytes of IRIS", source.len()),
                     },
                 );
+                let replaced = coordinator
+                    .hot_swap()
+                    .lease(&function)
+                    .map_err(|e| EvolutionError::Runtime(e.to_string()))?;
+                if let Some(trials) = &trials {
+                    trials.traces().clear();
+                }
                 let outcome = compile_candidate(&source, &name).and_then(|module| {
                     coordinator.evaluate_and_promote_control(
                         &source,
@@ -438,7 +643,7 @@ fn run_loop(
                                 time: t,
                                 kind: LiveEventKind::Promoted,
                                 subject: name,
-                                detail: if split {
+                                detail: (if split {
                                     let scale =
                                         super::F64_ERROR_SCALE * receipt.canary.cases as f64;
                                     format!(
@@ -456,9 +661,20 @@ fn run_loop(
                                         receipt.canary.baseline_absolute_error,
                                         receipt.canary.candidate_absolute_error
                                     )
-                                },
+                                }) + &receipt
+                                    .fresh
+                                    .as_ref()
+                                    .map_or_else(String::new, |fresh| format!("; {fresh}")),
                             },
                         );
+                        shadow = trials
+                            .as_ref()
+                            .filter(|_| config.watch_result)
+                            .map(|trials| Shadow {
+                                controller: replaced,
+                                state: (x, v),
+                                race: trials.race_after_trials(),
+                            });
                         current = Some(receipt);
                     }
                     Err(error) => emit(
@@ -514,6 +730,7 @@ fn run_loop(
                 None => false,
             };
             if rolled_back {
+                shadow = None;
                 let restored = coordinator
                     .hot_swap()
                     .active_generation(&function)
@@ -537,11 +754,7 @@ fn run_loop(
             }
             if !(force.is_finite() && within(&inputs, force)) {
                 // The actuator saturates; the trusted bound, not the controller, decides.
-                let limited = if force.is_finite() {
-                    force.clamp(low, high)
-                } else {
-                    0.0
-                };
+                let limited = actuator(force, low, high);
                 emit(
                     &mut events,
                     LiveEvent {
@@ -561,24 +774,16 @@ fn run_loop(
             }
         }
 
-        let next = plant
-            .call_record(
-                "plant",
-                &[
-                    RecordField::F64(x),
-                    RecordField::F64(v),
-                    RecordField::F64(force),
-                    RecordField::F64(config.dt),
-                ],
-            )
-            .map_err(|e| EvolutionError::Runtime(format!("plant: {e}")))?;
-        x = as_f64(&next[0]);
-        v = as_f64(&next[1]);
+        let in_segment = step - segment * steps_per_segment;
+        if let Some(shadow) = shadow.as_mut().filter(|_| in_segment == 0) {
+            // Each new target is a new race from the same place.
+            shadow.state = (x, v);
+        }
+        (x, v) = step_plant(&plant, (x, v), force, config.dt)?;
         peak = peak.max(force.abs());
 
         let error = target - x;
         let settled = error.abs() < 0.02 * target.abs().max(1.0) && v.abs() < 0.05;
-        let in_segment = step - segment * steps_per_segment;
         settled_at = match (settled, settled_at) {
             (true, None) => Some(in_segment),
             (false, Some(_)) => None,
@@ -597,6 +802,40 @@ fn run_loop(
             });
             settled_at = None;
             peak = 0.0;
+        }
+
+        // Would the controller that was replaced have done better?
+        let too_far_behind = match (&mut shadow, &trials) {
+            (Some(shadow), Some(trials)) => {
+                let old = shadow
+                    .controller
+                    .call_f64_n(&[target - shadow.state.0, shadow.state.1])
+                    .map_err(|e| EvolutionError::Runtime(e.to_string()))?;
+                let old = actuator(old, low, high);
+                shadow.state = step_plant(&trials.plant, shadow.state, old, config.dt)?;
+                let distance = (target - shadow.state.0).abs();
+                shadow.race.step(distance, error.abs()).then_some(distance)
+            }
+            _ => None,
+        };
+        if let Some(distance) = too_far_behind {
+            shadow = None;
+            if let Some(receipt) = current.take() {
+                let detail = format!(
+                    "the result got worse: {:.3} from the target, where the controller before would be {distance:.3} from it",
+                    error.abs()
+                );
+                let restored = coordinator.roll_back_for_result(&receipt, &detail, Some(audit))?;
+                emit(
+                    &mut events,
+                    LiveEvent {
+                        time: t,
+                        kind: LiveEventKind::RolledBack,
+                        subject: format!("generation {}", receipt.swap.generation),
+                        detail: format!("{detail}; generation {restored} restored"),
+                    },
+                );
+            }
         }
 
         if config.realtime {

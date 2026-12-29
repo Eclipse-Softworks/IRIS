@@ -803,6 +803,14 @@ pub fn compile_to_module_strict(source: &str, module_name: &str) -> Result<IrMod
     compile_ast_to_module_with_effect_mode(&mut ast_module, module_name, None, true)
 }
 
+/// Source text that the operator trusts: it may use the standard library, and
+/// needs no effect clauses.
+pub(crate) fn compile_trusted_source(source: &str, module_name: &str) -> Result<IrModule, Error> {
+    let mut ast_module =
+        compiler::FileCompiler::new().compile_source_stdlib_only_to_ast(source, module_name)?;
+    compile_ast_to_module(&mut ast_module, module_name, None)
+}
+
 /// Compiles an IRIS source string to a `IrModule` suitable for debugging.
 ///
 /// Runs standard passes but skips heavy optimizations (inlining, DCE, loop unrolling)

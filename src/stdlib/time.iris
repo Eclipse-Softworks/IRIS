@@ -170,6 +170,29 @@ pub def datetime_to_epoch_s(dt: &DateTime) -> i64 {
     (days * 86400) + (dt.hour * 3600) + (dt.minute * 60) + dt.second
 }
 
+// --- The time zone of this computer ---
+
+extern def iris_time_zone_minutes(epoch_s: i64) -> i64 effect time
+
+/// How many minutes the clocks here are ahead of UTC at that moment, in seconds
+/// since epoch: 120 in Johannesburg, 60 or 120 in Berlin, below 0 in the west.
+pub def zone_minutes(epoch_s: i64) -> i64 effect time { iris_time_zone_minutes(epoch_s) }
+
+/// What calendar and clock on the wall show at a moment, in milliseconds since
+/// epoch. (`epoch_ms_to_datetime` gives UTC.)
+pub def local_datetime(epoch_ms: i64) -> DateTime effect time {
+    epoch_ms_to_datetime(epoch_ms + zone_minutes(floor_div(epoch_ms, 1000)) * 60000)
+}
+
+/// What calendar and clock on the wall show now.
+pub def local_now() -> DateTime effect time { local_datetime(time_now_ms()) }
+
+/// `+02:00`, for minutes ahead of UTC.
+pub def format_zone(minutes: i64) -> str effect alloc {
+    val size = if minutes < 0 { 0 - minutes } else { minutes };
+    (if minutes < 0 { "-" } else { "+" }) + pad2(size / 60) + ":" + pad2(size % 60)
+}
+
 // Internal zero-padding helpers
 def pad2(n: i64) -> str effect alloc {
     if n < 10 { concat("0", to_str(n)) } else { to_str(n) }

@@ -6037,6 +6037,11 @@ fn suggest_bring_for_name(name: &str) -> Option<String> {
         ("readdir", "std.os"),
         ("exists", "std.os"),
         ("make_dir", "std.os"),
+        ("delete_file", "std.fs"),
+        ("move_file", "std.fs"),
+        ("replace_file", "std.fs"),
+        ("local_now", "std.time"),
+        ("zone_minutes", "std.time"),
         ("cpu_count", "std.os"),
         // std.testing
         ("assert_eq", "std.testing"),

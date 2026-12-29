@@ -1,0 +1,28 @@
+// Sets each candidate tasks that nobody could know before: numbers drawn from a
+// seed that the host makes up when the candidate is offered. A policy that only
+// learned cases.json by heart fails here.
+record World { asked: list<i64>, next: i64, off: f64 }
+
+const QUESTIONS: i64 = 8
+
+def begin(seed: i64) -> World {
+    val asked: list<i64> = list()
+    var state = seed
+    for _ in 0..QUESTIONS {
+        state = (state % 2147483647) * 48271 % 2147483647
+        push(asked, state % 601 - 300)
+    }
+    World { asked: asked, next: 0, off: 0.0 }
+}
+
+def observe(w: World) -> i64 { w.asked[w.next] }
+
+def advance(w: World, answer: i64) -> World {
+    val off = abs((answer - 3 * w.asked[w.next]) to f64)
+    World { asked: w.asked, next: w.next + 1, off: w.off + off }
+}
+
+def done(w: World) -> bool { w.next == QUESTIONS }
+
+/// The mean distance from three times the number.
+def cost(w: World) -> f64 { w.off / (QUESTIONS to f64) }

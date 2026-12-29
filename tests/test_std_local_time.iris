@@ -1,0 +1,37 @@
+// The time zone of the computer in std.time, whichever it is.
+bring std.time
+
+def test_zones_are_written_as_people_write_them() -> i64 {
+    assert(format_zone(0) == "+00:00" && format_zone(120) == "+02:00")
+    assert(format_zone(-210) == "-03:30" && format_zone(345) == "+05:45")
+    0
+}
+
+def test_the_wall_shows_utc_and_the_zone() -> i64 {
+    for at in [0, 1782820800123, 1798761599999, 4102444800000] {
+        val here = local_datetime(at)
+        val ahead = zone_minutes(at / 1000)
+        assert(datetime_to_epoch_s(&here) == at / 1000 + ahead * 60)
+        assert(here.millisecond == at % 1000)
+        // The same day of the week as UTC, or one beside it.
+        val there = epoch_ms_to_datetime(at)
+        assert(contains("0 1 6", to_str((here.day_of_week - there.day_of_week + 7) % 7)))
+    }
+    0
+}
+
+def test_now_is_now() -> i64 {
+    val before = now_s()
+    val here = local_now()
+    val shown = datetime_to_epoch_s(&here) - zone_minutes(before) * 60
+    assert(shown >= before && shown <= now_s())
+    0
+}
+
+def main() -> i64 {
+    assert(test_zones_are_written_as_people_write_them() == 0)
+    assert(test_the_wall_shows_utc_and_the_zone() == 0)
+    assert(test_now_is_now() == 0)
+    println("local time: ok")
+    0
+}

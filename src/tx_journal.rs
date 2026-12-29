@@ -250,7 +250,7 @@ fn atomic_write_wal(wal_path: &Path, wal: &WalTransaction) -> std::io::Result<()
 /// cannot be replaced; a search index, an editor or a virus check opens a new
 /// file for a moment. About two seconds of trying again get past that, as in
 /// the native `iris_tx_replace_file`.
-fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut wait = 1;
     loop {
         let error = match std::fs::rename(src, dst) {

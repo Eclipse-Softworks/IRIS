@@ -6661,6 +6661,104 @@ int64_t iris_fs_copy(const char *from, const char *to) {
   return outcome;
 }
 
+/* Deletes a file. 0 when done, 1 when there is none, 2 for a folder, 3 when
+ * the system refuses (in use, not permitted), 4 inside a transaction, which
+ * could not take it back. A link is deleted, not what it leads to. */
+int64_t iris_fs_delete(const char *path) {
+  iris_sandbox_require_fs_write(path);
+  if (iris_tx_top)
+    return 4;
+  int exists = 0, is_dir = 0;
+  if (!iris_tx_path_state(path, &exists, &is_dir))
+    return 3;
+  if (!exists || is_dir)
+    return exists ? 2 : 1;
+#if defined(_WIN32)
+  /* Somebody may have it open for a moment: see iris_tx_replace_file. */
+  for (DWORD wait = 1; remove(path) != 0; wait *= 2) {
+    DWORD error = GetLastError();
+    if (wait > 1024 ||
+        (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION))
+      return 3;
+    Sleep(wait);
+  }
+#elif defined(__wasm__)
+  if (remove(path) != 0)
+    return 3;
+#else
+  if (unlink(path) != 0)
+    return errno == ENOENT ? 1 : 3;
+#endif
+  return 0;
+}
+
+/* Moves `from` to `to` where nothing is, in one step: nobody's file is lost,
+ * also when it appears at the same moment. 0, 3 when something is there, 4. */
+static int64_t move_to_free_place(const char *from, const char *to) {
+#if defined(_WIN32)
+  for (DWORD wait = 1;; wait *= 2) {
+    if (MoveFileExA(from, to, MOVEFILE_WRITE_THROUGH))
+      return 0;
+    DWORD error = GetLastError();
+    if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS)
+      return 3;
+    if (wait > 1024 ||
+        (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION))
+      return 4;
+    Sleep(wait);
+  }
+#else
+#if !defined(__wasm__)
+  /* A second name for the file, and then the first one goes. */
+  if (linkat(AT_FDCWD, from, AT_FDCWD, to, 0) == 0) {
+    if (unlink(from) == 0)
+      return 0;
+    (void)unlink(to);
+    return 4;
+  }
+  if (errno == EEXIST)
+    return 3;
+  if (errno == EXDEV || errno == ENOENT || errno == EACCES)
+    return 4;
+#endif
+  /* A disk without second names. */
+  int exists = 0, is_dir = 0;
+  if (!iris_tx_path_state(to, &exists, &is_dir))
+    return 4;
+  if (exists)
+    return 3;
+  return rename(from, to) == 0 ? 0 : 4;
+#endif
+}
+
+/* Moves a file on one drive. 0 when done, 1 when there is no `from`, 2 when
+ * one of the two is a folder, 3 when `to` is there and `replace` is 0, 4 when
+ * the system refuses (in use, not permitted, another drive), 5 inside a
+ * transaction. */
+int64_t iris_fs_move(const char *from, const char *to, int64_t replace) {
+  iris_sandbox_require_fs_read(from);
+  iris_sandbox_require_fs_write(from);
+  iris_sandbox_require_fs_write(to);
+  if (iris_tx_top)
+    return 5;
+  int exists = 0, is_dir = 0;
+  if (!iris_tx_path_state(from, &exists, &is_dir))
+    return 4;
+  if (!exists || is_dir)
+    return exists ? 2 : 1;
+  if (!iris_tx_path_state(to, &exists, &is_dir))
+    return 4;
+  if (exists && is_dir)
+    return 2;
+  int64_t outcome = replace ? (iris_tx_replace_file(from, to) ? 0 : 4)
+                            : move_to_free_place(from, to);
+  if (outcome == 0) {
+    iris_tx_sync_parent_dir(to);
+    iris_tx_sync_parent_dir(from);
+  }
+  return outcome;
+}
+
 /* 0 when the file can be read, 1 when there is none, 2 when it is there and
  * cannot be read (locked, not permitted). */
 int64_t iris_fs_text_state(const char *path) {
@@ -11186,6 +11284,35 @@ double iris_tensor_item(IrisTensor *tensor) {
 #include <sys/time.h>
 #include <unistd.h>
 #endif
+
+/* How many minutes the clock of this computer's time zone is ahead of UTC at
+ * that moment, with its summer time. 0 where there is no time zone. */
+int64_t iris_time_zone_minutes(int64_t epoch_s) {
+#if defined(_WIN32)
+  /* Hundreds of nanoseconds since 1601; the calendar begins there. */
+  if (epoch_s < -11644387200LL)
+    epoch_s = -11644387200LL;
+  if (epoch_s > 253402214400LL)
+    epoch_s = 253402214400LL;
+  uint64_t ticks = (uint64_t)(epoch_s + 11644473600LL) * 10000000ULL;
+  FILETIME utc = {(DWORD)ticks, (DWORD)(ticks >> 32)}, there;
+  SYSTEMTIME day, local;
+  if (!FileTimeToSystemTime(&utc, &day) ||
+      !SystemTimeToTzSpecificLocalTimeEx(NULL, &day, &local) ||
+      !SystemTimeToFileTime(&local, &there))
+    return 0;
+  uint64_t shown = ((uint64_t)there.dwHighDateTime << 32) | there.dwLowDateTime;
+  return ((int64_t)shown - (int64_t)ticks) / 600000000LL;
+#elif defined(__wasm__)
+  (void)epoch_s;
+  return 0;
+#else
+  time_t t = (time_t)epoch_s;
+  struct tm local;
+  tzset();
+  return localtime_r(&t, &local) ? (int64_t)local.tm_gmtoff / 60 : 0;
+#endif
+}
 
 int64_t iris_now_ms(void) {
 #ifdef _WIN32

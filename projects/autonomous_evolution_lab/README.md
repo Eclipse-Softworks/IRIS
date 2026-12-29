@@ -29,7 +29,8 @@ Change the candidate within the declared ABI, add adversarial cases, and inspect
 .\projects\autonomous_evolution_lab\run.ps1 -Iris iris
 ```
 
-The script hashes constitution.txt, runs the seven coordinator gates, and
+The script hashes constitution.txt, runs the seven coordinator gates, lets both
+versions solve fresh tasks from [judge.iris](judge.iris), and
 retains audit.jsonl and its head checkpoint in a fresh temporary directory.
 It prints the directory for inspection. The integration test is:
 

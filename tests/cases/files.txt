@@ -207,3 +207,88 @@ true
 err("cannot read raw.bin: the file is not text: it holds a zero byte (use file_read_bytes)")
 ok(true)
 [97, 0, 13, 10, 255]
+
+=== files are deleted, moved and replaced
+--- main.iris
+bring std.fs
+bring std.os
+def told(r: result<bool, str>) { println(to_str(r)) }
+def main() -> i64 {
+    unwrap(write_text("né.txt", "one"))
+    unwrap(write_text("b.txt", "two"))
+    make_dir("folder")
+    told(move_file("né.txt", "b.txt"))
+    told(move_file("né.txt", "folder"))
+    told(move_file("folder", "c"))
+    told(move_file("none.txt", "c.txt"))
+    told(move_file("né.txt", "nowhere/c.txt"))
+    told(move_file("né.txt", "folder/日.txt"))
+    println(to_str(file_exists("né.txt")) + " " + unwrap(read_text("folder/日.txt")) + " " + unwrap(read_text("b.txt")))
+    told(replace_file("folder/日.txt", "b.txt"))
+    told(replace_file("b.txt", "new.txt"))
+    println(to_str(file_exists("b.txt")) + " " + unwrap(read_text("new.txt")))
+    told(delete_file("folder"))
+    told(delete_file("b.txt"))
+    told(delete_file("new.txt"))
+    println(to_str(file_exists("new.txt")) + " " + to_str(len(readdir("folder"))))
+    0
+}
+--- prints
+err("cannot move né.txt to b.txt: there is a file already")
+err("cannot move né.txt to folder: one of them is a folder")
+err("cannot move folder to c: one of them is a folder")
+err("cannot move none.txt to c.txt: no such file")
+err("cannot move né.txt to nowhere/c.txt: it is in use, not permitted, or on another drive")
+ok(true)
+false one two
+ok(true)
+ok(true)
+false one
+err("cannot delete folder: it is a folder")
+err("cannot delete b.txt: no such file")
+ok(true)
+false 0
+
+=== a transaction neither deletes nor moves files
+--- main.iris
+bring std.fs
+def main() -> i64 {
+    unwrap(write_text("a.txt", "kept"))
+    transaction_begin()
+    println(to_str(delete_file("a.txt")))
+    println(to_str(move_file("a.txt", "b.txt")))
+    println(to_str(replace_file("a.txt", "b.txt")))
+    transaction_rollback()
+    println(unwrap(read_text("a.txt")) + " " + to_str(file_exists("b.txt")))
+    0
+}
+--- prints
+err("cannot delete a.txt: a transaction is open")
+err("cannot move a.txt to b.txt: a transaction is open")
+err("cannot move a.txt to b.txt: a transaction is open")
+kept false
+
+=== the clock on the wall
+--- main.iris
+bring std.time
+def main() -> i64 {
+    println(join([format_zone(120), format_zone(0), format_zone(-210), format_zone(345)], " "))
+    for at in [0, 1782820800, 1767225599, -86400, -99999999999999, 99999999999999] {
+        val ahead = zone_minutes(at)
+        assert(ahead >= -960 && ahead <= 960, to_str(ahead))
+    }
+    // The wall shows UTC and what the zone adds, over the end of a day, too.
+    for at in [1782820800123, 1798761599999, -1] {
+        val here = local_datetime(at)
+        val seconds = datetime_to_epoch_s(&here)
+        assert(seconds == (at - here.millisecond) / 1000 + zone_minutes(at / 1000) * 60)
+    }
+    val before = now_s()
+    val shown = datetime_to_epoch_s(&local_now()) - zone_minutes(before) * 60
+    assert(shown >= before && shown <= now_s() + 1)
+    println("ok")
+    0
+}
+--- prints
++02:00 +00:00 -03:30 +05:45
+ok
