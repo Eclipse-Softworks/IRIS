@@ -24,6 +24,12 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 1
+    ignore:
+      # The editor types may not be newer than the oldest VS Code the extension
+      # supports (engines.vscode in vscode-iris/package.json), or packaging fails.
+      # Raise both together, by hand.
+      - dependency-name: "@types/vscode"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       extension-dependencies:
         update-types: [minor, patch]
