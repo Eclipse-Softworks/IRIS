@@ -20,6 +20,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github
+            installer
             tools
             packaging
       - name: Test Pupil and CI dependencies
