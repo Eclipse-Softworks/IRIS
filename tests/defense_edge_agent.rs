@@ -323,6 +323,7 @@ fn palantir_defense_edge_mtls_keepalive_constitution_and_live_rollback() {
                 max_consecutive_traps: 1,
             },
             live_sandbox: None,
+            judge: None,
         },
     };
 

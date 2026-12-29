@@ -904,6 +904,7 @@ IRIS_EXPORT double      iris_pytorch_train_step(void* model, IrisTensor** inputs
 // Time / OS
 // ---------------------------------------------------------------------------
 int64_t iris_now_ms(void);
+int64_t iris_time_zone_minutes(int64_t epoch_s);
 int64_t iris_clock_us(void);
 void    iris_sleep_ms(int64_t ms);
 
@@ -1009,6 +1010,8 @@ int64_t iris_tls_close_listener(int64_t listener_handle);
 int64_t iris_evolve_open(const char* manifest_json, const char* baseline_source, const char* constitution_text, const char* scenarios_json, const char* audit_path);
 char*   iris_evolve_call(int64_t handle, const char* gateway, const char* input_json);
 char*   iris_evolve_propose(int64_t handle, const char* candidate_source);
+char*   iris_evolve_judge(int64_t handle, const char* judge_source, int64_t trials);
+char*   iris_evolve_report(int64_t handle, double cost);
 char*   iris_evolve_rollback(int64_t handle);
 int64_t iris_evolve_generation(int64_t handle);
 char*   iris_evolve_audit_verify(const char* audit_path);
@@ -1028,6 +1031,8 @@ IrisVal* iris_json_parse(const char* str);
 char*    iris_json_stringify(IrisVal* val);
 char*    iris_json_query(const char* json, const char* path);
 int64_t  iris_fs_copy(const char* from, const char* to);
+int64_t  iris_fs_delete(const char* path);
+int64_t  iris_fs_move(const char* from, const char* to, int64_t replace);
 int64_t  iris_fs_text_state(const char* path);
 int64_t  iris_fs_put_text(const char* path, const char* text);
 

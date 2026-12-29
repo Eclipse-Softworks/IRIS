@@ -63,7 +63,10 @@ def capture(directory):
                  "--audit", log, "--audit-head", head,
                  "--min-output=-10", "--max-output", "10", "--setpoints", "1,5,-2,3",
                  "--hold", "8", "--dt", "0.02", "--offer-every", "4",
-                 "--require-allocation-free")
+                 "--require-allocation-free",
+                 # The replay shows what the rating does in service. With fresh
+                 # trials the second candidate would never get to drive.
+                 "--trials", "0", "--no-result-watch")
     print(report)
     audit = log.read_text(encoding="utf-8")
     records = [json.loads(line) for line in audit.splitlines()]

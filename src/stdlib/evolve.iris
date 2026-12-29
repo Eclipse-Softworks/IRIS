@@ -14,6 +14,8 @@ pub record EvolveHost {
 extern def iris_evolve_open(manifest_json: str, baseline_source: str, constitution_text: str, scenarios_json: str, audit_path: str) -> i64 effect io, alloc
 extern def iris_evolve_call(handle: i64, gateway: str, input_json: str) -> str effect io, alloc
 extern def iris_evolve_propose(handle: i64, candidate_source: str) -> str effect io, alloc
+extern def iris_evolve_judge(handle: i64, judge_source: str, trials: i64) -> str effect io, alloc
+extern def iris_evolve_report(handle: i64, cost: f64) -> str effect io, alloc
 extern def iris_evolve_rollback(handle: i64) -> str effect io, alloc
 extern def iris_evolve_generation(handle: i64) -> i64 effect io
 extern def iris_evolve_audit_verify(audit_path: str) -> str effect io, alloc
@@ -114,6 +116,37 @@ pub def evolve_audit_count(audit_path: &str) -> result<i64, str> effect io, allo
     val report = iris_evolve_audit_verify(audit_path)
     if iris_json_query(report, "ok") != "true" { return err(iris_json_query(report, "error")) }
     when parse_i64(iris_json_query(report, "count")) { some(n) => ok(n), none => err("the report has no count") }
+}
+
+/// Makes every candidate also solve `trials` fresh tasks, and do better than the
+/// running version. Without it a candidate that learned the scenarios by heart
+/// passes. The judge is a program of its own that no candidate sees:
+///
+///     record World { .. }                     // what it knows about one task
+///     record Ask { gateway: str, input: str } // one call, its input as JSON
+///     def begin(seed: i64) -> World           // a new task from a secret seed
+///     def observe(w: World) -> Ask            // the next call
+///     def advance(w: World, reply: str) -> World
+///     def done(w: World) -> bool
+///     def cost(w: World) -> f64               // how badly it went, 0 is perfect
+///
+/// With `def rate(gateway: str, input: str, reply: str) -> f64` it also gives
+/// each answer of `evolve_call` a cost, as `evolve_report` does. 16 trials are a
+/// good number to begin with.
+pub def evolve_judge(host: &EvolveHost, judge_source: &str, trials: i64) -> result<i64, str> effect io, alloc {
+    val receipt = iris_evolve_judge(host.handle, judge_source, trials)
+    if iris_json_query(receipt, "ok") == "true" { ok(trials) } else { err(iris_json_query(receipt, "error")) }
+}
+
+/// Tells the host how badly a piece of work of the running version went: a
+/// number from 0, which is perfect, such as a distance, a loss or the minutes it
+/// took. When the costs since the last upgrade are clearly worse than those
+/// before it, the upgrade is undone, and the answer is `ok(true)`. That takes at
+/// least 8 reports on each side.
+pub def evolve_report(host: &EvolveHost, cost: f64) -> result<bool, str> effect io, alloc {
+    val receipt = iris_evolve_report(host.handle, cost)
+    if iris_json_query(receipt, "ok") != "true" { return err(iris_json_query(receipt, "error")) }
+    ok(iris_json_query(receipt, "undone") == "true")
 }
 
 /// Tries candidates until one is accepted, at most `tries`. `next` gets the

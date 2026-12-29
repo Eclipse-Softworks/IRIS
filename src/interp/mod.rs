@@ -88,6 +88,19 @@ pub(crate) fn eval_untrusted(
     })
 }
 
+thread_local! {
+    static BIG_STACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` where many `eval_untrusted` calls can follow one another without
+/// each needing a thread of its own.
+pub(crate) fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    crate::with_compiler_stack(None, || {
+        BIG_STACK.set(true);
+        f()
+    })
+}
+
 fn untrusted<T: Send>(
     opts: InterpOptions,
     f: impl FnOnce(InterpOptions) -> Result<T, InterpError> + Send,
@@ -105,7 +118,7 @@ fn untrusted<T: Send>(
     };
     // A few calls fit on every stack; more could end the whole process when the
     // caller's thread has a small one.
-    if opts.max_depth <= 64 {
+    if opts.max_depth <= 64 || BIG_STACK.get() {
         run()
     } else {
         crate::with_compiler_stack(None, run)
@@ -849,6 +862,182 @@ fn copy_file_bytes(from: &str, to: &str) -> Result<i64, InterpError> {
     } else {
         2
     })
+}
+
+/// Whether something is at `path`, and whether it is a folder.
+fn path_state(path: &str) -> std::io::Result<Option<bool>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(found) => {
+            #[cfg(windows)]
+            let folder = {
+                // A link to a folder is a folder there, too.
+                use std::os::windows::fs::MetadataExt;
+                found.file_attributes() & 0x10 != 0
+            };
+            #[cfg(not(windows))]
+            let folder = found.is_dir();
+            Ok(Some(folder))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Tries again for about two seconds while somebody has the file open.
+fn while_in_use(mut action: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut wait = 1;
+    loop {
+        match action() {
+            // Sharing violation, lock violation.
+            Err(e)
+                if cfg!(windows) && wait <= 1024 && matches!(e.raw_os_error(), Some(32 | 33)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                wait *= 2;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Deletes a file; the answers of the native `iris_fs_delete`.
+fn delete_file(path: &str) -> Result<i64, InterpError> {
+    security::check_fs_write(path)?;
+    if transaction_depth() != 0 {
+        return Ok(4);
+    }
+    Ok(match path_state(path) {
+        Err(_) => 3,
+        Ok(None) => 1,
+        Ok(Some(true)) => 2,
+        Ok(Some(false)) => match while_in_use(|| std::fs::remove_file(path)) {
+            Ok(()) => 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1,
+            Err(_) => 3,
+        },
+    })
+}
+
+/// Moves a file to where nothing is, in one step.
+fn move_to_free_place(from: &str, to: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (from, to) = (wide(from), wide(to));
+        // SAFETY: both texts end with a zero and live through the call.
+        match unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } {
+            0 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::ErrorKind::{AlreadyExists, CrossesDevices, NotFound, PermissionDenied};
+        match std::fs::hard_link(from, to) {
+            Ok(()) => std::fs::remove_file(from).inspect_err(|_| {
+                let _ = std::fs::remove_file(to);
+            }),
+            Err(e)
+                if matches!(e.kind(), AlreadyExists | CrossesDevices | NotFound)
+                    || (e.kind() == PermissionDenied && e.raw_os_error() == Some(libc::EACCES)) =>
+            {
+                Err(e)
+            }
+            // A disk without second names.
+            Err(_) if matches!(path_state(to), Ok(None)) => std::fs::rename(from, to),
+            Err(_) => Err(AlreadyExists.into()),
+        }
+    }
+}
+
+/// Moves a file; the answers of the native `iris_fs_move`.
+fn move_file(from: &str, to: &str, replace: bool) -> Result<i64, InterpError> {
+    security::check_fs_read(from)?;
+    security::check_fs_write(from)?;
+    security::check_fs_write(to)?;
+    if transaction_depth() != 0 {
+        return Ok(5);
+    }
+    match path_state(from) {
+        Err(_) => return Ok(4),
+        Ok(None) => return Ok(1),
+        Ok(Some(true)) => return Ok(2),
+        Ok(Some(false)) => {}
+    }
+    match path_state(to) {
+        Err(_) => return Ok(4),
+        Ok(Some(true)) => return Ok(2),
+        Ok(_) => {}
+    }
+    let moved = if replace {
+        crate::tx_journal::replace_file(from.as_ref(), to.as_ref())
+    } else {
+        while_in_use(|| move_to_free_place(from, to))
+    };
+    Ok(match moved {
+        Ok(()) => 0,
+        Err(e) if !replace && e.kind() == std::io::ErrorKind::AlreadyExists => 3,
+        Err(_) => 4,
+    })
+}
+
+/// Minutes ahead of UTC in this computer's time zone; the answers of the
+/// native `iris_time_zone_minutes`.
+// The types of C are `i64` on some systems only.
+#[allow(clippy::unnecessary_cast)]
+fn time_zone_minutes(epoch_s: i64) -> i64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{
+            FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx,
+        };
+        // Hundreds of nanoseconds since 1601; the calendar begins there.
+        let ticks = (epoch_s.clamp(-11_644_387_200, 253_402_214_400) + 11_644_473_600) * 10_000_000;
+        let utc = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        // SAFETY: plain numbers, for which zero is a value.
+        let (mut day, mut local): (SYSTEMTIME, SYSTEMTIME) =
+            unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+        let mut there = utc;
+        // SAFETY: every pointer is to a local value; null is the zone in use.
+        let known = unsafe {
+            FileTimeToSystemTime(&utc, &mut day) != 0
+                && SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &day, &mut local) != 0
+                && SystemTimeToFileTime(&local, &mut there) != 0
+        };
+        let shown = (i64::from(there.dwHighDateTime) << 32) | i64::from(there.dwLowDateTime);
+        if known {
+            (shown - ticks) / 600_000_000
+        } else {
+            0
+        }
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn tzset();
+        }
+        let t = epoch_s as libc::time_t;
+        // SAFETY: `tm` is plain data that `localtime_r` fills.
+        unsafe {
+            let mut local: libc::tm = std::mem::zeroed();
+            tzset();
+            if libc::localtime_r(&t, &mut local).is_null() {
+                0
+            } else {
+                local.tm_gmtoff as i64 / 60
+            }
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = epoch_s;
+        0
+    }
 }
 
 /// The answers of the native `iris_fs_text_state`, and 3 for a file that is
@@ -5581,6 +5770,13 @@ impl<'m> Interpreter<'m> {
                 &str_arg(&args[0]),
                 &str_arg(&args[1]),
             )?)),
+            "iris_fs_delete" => Ok(IrValue::I64(delete_file(&str_arg(&args[0]))?)),
+            "iris_fs_move" => Ok(IrValue::I64(move_file(
+                &str_arg(&args[0]),
+                &str_arg(&args[1]),
+                i64_arg(&args[2]) != 0,
+            )?)),
+            "iris_time_zone_minutes" => Ok(IrValue::I64(time_zone_minutes(i64_arg(&args[0])))),
             "iris_fs_text_state" => Ok(IrValue::I64(text_file_state(&str_arg(&args[0]))?)),
             "iris_fs_put_text" => Ok(IrValue::I64(put_text_file(
                 &str_arg(&args[0]),
@@ -5907,6 +6103,20 @@ impl<'m> Interpreter<'m> {
                     handle,
                     &candidate_source,
                 )))
+            }
+            "iris_evolve_judge" => {
+                let handle = i64_arg(&args[0]);
+                let source = str_arg(&args[1]);
+                let trials = i64_arg(&args[2]);
+                Ok(IrValue::Str(evolve_store::judge(handle, &source, trials)))
+            }
+            "iris_evolve_report" => {
+                let handle = i64_arg(&args[0]);
+                let cost = match &args[1] {
+                    IrValue::F64(cost) => *cost,
+                    _ => f64::NAN,
+                };
+                Ok(IrValue::Str(evolve_store::report(handle, cost)))
             }
             "iris_evolve_rollback" => {
                 let handle = i64_arg(&args[0]);
@@ -7574,246 +7784,7 @@ mod tls_store {
     }
 }
 
-/// First-class `std.evolve` coordinator handle table inside the IRIS host.
-mod evolve_store {
-    use crate::evolution::audit::{read_verified_records, EvolutionAuditLog};
-    use crate::evolution::constitution::CompiledConstitution;
-    use crate::evolution::manifest::ProgramManifest;
-    use crate::evolution::program::{
-        ProgramCoordinator, ProgramPolicy, ProgramPromotionReceipt, Scenario,
-    };
-    use crate::evolution::{compile_candidate, sha256_hex, EvolutionError, TrustedConstitution};
-    use serde_json::{json, Value};
-    use std::collections::HashMap;
-    use std::path::Path;
-    use std::sync::atomic::{AtomicI64, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
-
-    struct HostEntry {
-        coordinator: ProgramCoordinator,
-        constitution: TrustedConstitution,
-        compiled_constitution: Option<CompiledConstitution>,
-        scenarios: Vec<Scenario>,
-        audit: EvolutionAuditLog,
-        promotions: Vec<ProgramPromotionReceipt>,
-        upgrades: usize,
-    }
-
-    static NEXT_ID: AtomicI64 = AtomicI64::new(1);
-    static HOSTS: OnceLock<Mutex<HashMap<i64, Arc<Mutex<HostEntry>>>>> = OnceLock::new();
-
-    fn hosts() -> &'static Mutex<HashMap<i64, Arc<Mutex<HostEntry>>>> {
-        HOSTS.get_or_init(|| Mutex::new(HashMap::new()))
-    }
-
-    pub fn open(
-        manifest_json: &str,
-        baseline_source: &str,
-        constitution_text: &str,
-        scenarios_json: &str,
-        audit_path: &str,
-    ) -> i64 {
-        let manifest = match serde_json::from_str::<ProgramManifest>(manifest_json) {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("[std.evolve] open failed (manifest JSON): {e}");
-                return -1;
-            }
-        };
-        let baseline = match compile_candidate(baseline_source, "evolve_baseline") {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("[std.evolve] open failed (baseline compile): {e}");
-                return -1;
-            }
-        };
-        let scenarios = match serde_json::from_str::<Vec<Scenario>>(scenarios_json) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[std.evolve] open failed (scenarios JSON): {e}");
-                return -1;
-            }
-        };
-        let audit = match EvolutionAuditLog::open(Path::new(audit_path)) {
-            Ok(a) => a,
-            Err(e) => {
-                eprintln!("[std.evolve] open failed (audit open): {e}");
-                return -1;
-            }
-        };
-        let policy = ProgramPolicy::default();
-        let coordinator = match ProgramCoordinator::new(policy, manifest) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("[std.evolve] open failed (coordinator): {e}");
-                return -1;
-            }
-        };
-        if let Err(e) = coordinator.install_baseline(baseline) {
-            eprintln!("[std.evolve] open failed (install baseline): {e}");
-            return -1;
-        }
-        let compiled_constitution = if constitution_text.contains("def check(") {
-            let digest = sha256_hex(constitution_text.as_bytes());
-            match CompiledConstitution::from_source(constitution_text.as_bytes(), &digest, false) {
-                Ok(cc) => Some(cc),
-                Err(e) => {
-                    eprintln!("[std.evolve] open failed (constitution compile): {e}");
-                    return -1;
-                }
-            }
-        } else {
-            None
-        };
-        let entry = HostEntry {
-            coordinator,
-            constitution: TrustedConstitution::pinned(constitution_text.as_bytes().to_vec()),
-            compiled_constitution,
-            scenarios,
-            audit,
-            promotions: Vec::new(),
-            upgrades: 0,
-        };
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        hosts()
-            .lock()
-            .unwrap()
-            .insert(id, Arc::new(Mutex::new(entry)));
-        id
-    }
-
-    pub fn call(id: i64, gateway: &str, input_json: &str) -> String {
-        let Some(entry) = hosts().lock().unwrap().get(&id).cloned() else {
-            return json!({"ok": false, "error": "invalid evolve handle"}).to_string();
-        };
-        let input = if input_json.trim().is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_str::<Value>(input_json)
-                .unwrap_or_else(|_| Value::String(input_json.to_owned()))
-        };
-        let guard = entry.lock().unwrap();
-        match guard.coordinator.call(gateway, &input) {
-            Ok((gen, out)) => {
-                if let Some(cc) = &guard.compiled_constitution {
-                    if !cc.allows(gateway, &input, &out, false).unwrap_or(false) {
-                        return json!({"ok": false, "generation": gen, "error": "live safety constitution violation"}).to_string();
-                    }
-                }
-                json!({"ok": true, "generation": gen, "output": out}).to_string()
-            }
-            Err(e) => json!({"ok": false, "error": e.to_string()}).to_string(),
-        }
-    }
-
-    pub fn propose(id: i64, candidate_source: &str) -> String {
-        let Some(entry) = hosts().lock().unwrap().get(&id).cloned() else {
-            return json!({"promoted": false, "gate": "handle", "detail": "invalid evolve handle"})
-                .to_string();
-        };
-        let mut guard = entry.lock().unwrap();
-        guard.upgrades += 1;
-        let mod_name = format!("evolve_cand_{}", guard.upgrades);
-        let module = match compile_candidate(candidate_source, &mod_name) {
-            Ok(m) => m,
-            Err(e) => {
-                return json!({"promoted": false, "gate": "compile", "detail": e.to_string()})
-                    .to_string();
-            }
-        };
-        let HostEntry {
-            coordinator,
-            constitution,
-            compiled_constitution,
-            scenarios,
-            audit,
-            promotions,
-            ..
-        } = &mut *guard;
-        let compiled_ref = compiled_constitution.as_ref();
-        match coordinator.evaluate_and_promote(
-            candidate_source,
-            module,
-            scenarios,
-            constitution,
-            |step, output| {
-                compiled_ref
-                    .map(|cc| {
-                        cc.allows(&step.gateway, &step.input, output, false)
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(true)
-            },
-            Some(audit),
-        ) {
-            Ok(receipt) => {
-                let gen = receipt.swap.generation;
-                promotions.push(receipt);
-                json!({"promoted": true, "generation": gen}).to_string()
-            }
-            Err(err) => {
-                let gate = match &err {
-                    EvolutionError::Gate { gate, .. } => gate.name(),
-                    EvolutionError::Compile(_) => "compile",
-                    _ => "runtime",
-                };
-                json!({"promoted": false, "gate": gate, "detail": err.to_string()}).to_string()
-            }
-        }
-    }
-
-    pub fn rollback(id: i64) -> String {
-        let Some(entry) = hosts().lock().unwrap().get(&id).cloned() else {
-            return json!({"rolled_back": false, "error": "invalid evolve handle"}).to_string();
-        };
-        let mut guard = entry.lock().unwrap();
-        let Some(receipt) = guard.promotions.pop() else {
-            return json!({"rolled_back": false, "error": "no promotion to roll back"}).to_string();
-        };
-        match guard.coordinator.rollback_carrying_state(&receipt) {
-            Ok((gen, handoff)) => {
-                json!({"rolled_back": true, "generation": gen, "carried": handoff.carried})
-                    .to_string()
-            }
-            Err(e) => {
-                guard.promotions.push(receipt);
-                json!({"rolled_back": false, "error": e.to_string()}).to_string()
-            }
-        }
-    }
-
-    pub fn generation(id: i64) -> i64 {
-        let Some(entry) = hosts().lock().unwrap().get(&id).cloned() else {
-            return -1;
-        };
-        let gen = entry
-            .lock()
-            .unwrap()
-            .coordinator
-            .lease()
-            .map(|l| l.generation() as i64)
-            .unwrap_or(-1);
-        gen
-    }
-
-    pub fn audit_verify(audit_path: &str) -> String {
-        match read_verified_records(Path::new(audit_path)) {
-            Ok(recs) => {
-                let head = recs.last().map(|r| r.hash.as_str()).unwrap_or("");
-                json!({"ok": true, "count": recs.len(), "head_hash": head}).to_string()
-            }
-            Err(e) => json!({"ok": false, "error": e.to_string()}).to_string(),
-        }
-    }
-
-    pub fn close(id: i64) -> i64 {
-        if hosts().lock().unwrap().remove(&id).is_some() {
-            0
-        } else {
-            -1
-        }
-    }
-}
+use crate::evolution::host as evolve_store;
 
 mod udp_store {
     use std::cell::RefCell;

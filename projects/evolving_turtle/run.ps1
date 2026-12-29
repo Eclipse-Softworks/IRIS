@@ -6,7 +6,7 @@
 # ROS 2), and stops turtlesim again. The evolution log and the hash-chained
 # audit are printed as they happen; the script exits non-zero unless the
 # run ends with the expected story: the allocating candidate refused, the
-# unclamped one promoted then rolled back, the saturated one promoted, and
+# unclamped one refused in a fresh trial, the saturated one promoted, and
 # the audit chain verified.
 #
 # Environment: ROS2_DIR (default C:\dev\ros2_humble\ros2-windows), IRIS
@@ -26,8 +26,15 @@ if (-not $iris) { $iris = "iris" }
 $env:RMW_IMPLEMENTATION = "rmw_cyclonedds_cpp"
 $env:CYCLONEDDS_URI = "file://" + ((Join-Path $project "cyclonedds_local.xml") -replace '\\', '/')
 $env:AMENT_PREFIX_PATH = $ros
-$env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $ros "bin\platforms"
 $env:PATH = (Join-Path $ros "bin") + ";" + $env:PATH
+# Some installs keep Qt's plugins and libraries in their pixi environment.
+$platforms = Join-Path $ros "bin\platforms"
+$pixi = Join-Path $ros ".pixi\envs\default\Library"
+if (-not (Test-Path $platforms) -and (Test-Path (Join-Path $pixi "plugins\platforms"))) {
+    $platforms = Join-Path $pixi "plugins\platforms"
+    $env:PATH = (Join-Path $ros "bin") + ";" + (Join-Path $pixi "bin") + ";" + $env:PATH
+}
+$env:QT_QPA_PLATFORM_PLUGIN_PATH = $platforms
 
 $turtlesim = Start-Process -FilePath (Join-Path $ros "lib\turtlesim\turtlesim_node.exe") -PassThru -WindowStyle Normal
 try {
@@ -41,6 +48,7 @@ try {
 
     & $iris evolve-live `
         --plant (Join-Path $project "ros2_plant.iris") `
+        --model (Join-Path $project "model.iris") `
         --baseline (Join-Path $project "baseline.iris") `
         --candidate (Join-Path $project "candidates\with_history.iris") `
         --candidate (Join-Path $project "candidates\lqr_unclamped.iris") `
@@ -55,15 +63,14 @@ try {
     if ($code -ne 0) { throw "evolve-live failed (exit $code)" }
     $story = @(
         "rejected        with_history",
-        "promoted        lqr_unclamped",
-        "rolled back     generation 2",
+        "rejected        lqr_unclamped",
         "promoted        lqr_saturated",
         "audit chain verified"
     )
     $missing = $story | Where-Object { -not $text.Contains($_) }
     if ($missing) { throw ("the run did not show: " + ($missing -join "; ")) }
     Write-Host ""
-    Write-Host "evolving turtle: refused, promoted, rolled back, promoted, audit verified"
+    Write-Host "evolving turtle: refused, refused in a trial, promoted, audit verified"
 }
 finally {
     if (-not $turtlesim.HasExited) { Stop-Process -Id $turtlesim.Id -Force }

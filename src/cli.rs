@@ -304,6 +304,8 @@ pub enum Command {
         #[arg(long = "validate", default_value = "sandbox")]
         validate: String,
         #[command(flatten)]
+        judging: JudgeArgs,
+        #[command(flatten)]
         audit_trust: AuditTrustArgs,
     },
     /// Compile and atomically activate a whole program without behavioral gates
@@ -389,6 +391,8 @@ pub enum Command {
         /// `f64:N` searches control laws over N f64 inputs (1 <= N <= 8)
         #[arg(long, default_value = "i64")]
         abi: String,
+        #[command(flatten)]
+        judging: JudgeArgs,
         #[command(flatten)]
         audit_trust: AuditTrustArgs,
     },
@@ -780,6 +784,44 @@ pub struct AuditTrustArgs {
     pub require_separate_audit_domain: bool,
 }
 
+/// Judging by the result: fresh tasks that no candidate can know.
+#[derive(Args, Debug, Clone)]
+pub struct JudgeArgs {
+    /// IRIS program that sets fresh random tasks and gives the cost of the
+    /// result (`begin`, `observe`, `advance`, `done`, `cost`); each candidate
+    /// must solve them better than the running version
+    #[arg(long)]
+    pub judge: Option<PathBuf>,
+    /// Expected lowercase SHA-256 of the judge file
+    #[arg(long = "judge-sha256", requires = "judge")]
+    pub judge_sha256: Option<String>,
+    /// Fresh tasks for each candidate
+    #[arg(long, requires = "judge", default_value_t = crate::evolution::judge::DEFAULT_TRIALS)]
+    pub trials: usize,
+    /// Repeat the tasks of an earlier run, whose seed is in the audit log;
+    /// leave it out in service, where the tasks must stay secret
+    #[arg(long = "trial-seed", requires = "judge")]
+    pub trial_seed: Option<u64>,
+}
+
+impl JudgeArgs {
+    /// The judge, when one was given.
+    ///
+    /// # Errors
+    /// Says what is wrong with its file.
+    pub fn load(&self) -> Result<Option<crate::evolution::judge::Judge>, String> {
+        let Some(path) = &self.judge else {
+            return Ok(None);
+        };
+        let named = |error: &dyn std::fmt::Display| format!("judge '{}': {error}", path.display());
+        let source = std::fs::read_to_string(path).map_err(|e| named(&e))?;
+        crate::evolution::judge::Judge::from_source(&source, self.judge_sha256.as_deref())
+            .and_then(|judge| judge.with_trials(self.trials))
+            .map(|judge| Some(judge.with_seed(self.trial_seed)))
+            .map_err(|e| named(&e))
+    }
+}
+
 /// Result of `parse_args` — backward-compatible with the old API.
 /// `iris evolve-live`: a plant and controllers in IRIS, a loop on the host.
 #[derive(Args, Debug, Clone)]
@@ -854,6 +896,22 @@ pub struct EvolveLiveArgs {
     /// Pace the loop to the wall clock
     #[arg(long)]
     pub realtime: bool,
+    /// A model of the plant that only computes, for the fresh trials and the
+    /// watch after a swap; needed when the plant itself acts on the outside
+    /// world, such as a robot
+    #[arg(long)]
+    pub model: Option<PathBuf>,
+    /// Fresh random trials in which each candidate must get to the target
+    /// better than the running controller; 0 for none
+    #[arg(long, default_value_t = crate::evolution::judge::DEFAULT_TRIALS)]
+    pub trials: usize,
+    /// Repeat the trials of an earlier run, whose seed is in the audit log;
+    /// leave it out in service, where the tasks must stay secret
+    #[arg(long = "trial-seed")]
+    pub trial_seed: Option<u64>,
+    /// Do not undo a swap when the replaced controller would do better
+    #[arg(long = "no-result-watch")]
+    pub no_result_watch: bool,
     /// Maximum in-memory generations per slot (`N >= 1` or `unlimited`;
     /// default 8, or `IRIS_HOT_SWAP_RETENTION`)
     #[arg(long = "max-generations")]
@@ -978,6 +1036,8 @@ pub struct EvolveServeArgs {
     #[arg(long = "generation-archive")]
     pub generation_archive: Option<PathBuf>,
     #[command(flatten)]
+    pub judging: JudgeArgs,
+    #[command(flatten)]
     pub audit_trust: AuditTrustArgs,
     /// Bind address for the data-plane HTTP/TLS listener
     #[arg(long, default_value = "127.0.0.1")]
@@ -1098,6 +1158,7 @@ pub enum ParseArgsResult {
         bound: Vec<String>,
         require_allocation_free: bool,
         validate: String,
+        judging: JudgeArgs,
         audit_trust: AuditTrustArgs,
     },
     EvolveUnrestricted {
@@ -1130,6 +1191,7 @@ pub enum ParseArgsResult {
         min_output: Option<String>,
         max_output: Option<String>,
         abi: String,
+        judging: JudgeArgs,
         audit_trust: AuditTrustArgs,
     },
     Meta {
@@ -1429,6 +1491,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
             bound,
             require_allocation_free,
             validate,
+            judging,
             audit_trust,
         }) => Ok(ParseArgsResult::Evolve {
             baseline,
@@ -1448,6 +1511,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
             bound,
             require_allocation_free,
             validate,
+            judging,
             audit_trust,
         }),
         Some(Command::EvolveUnrestricted {
@@ -1481,6 +1545,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
             min_output,
             max_output,
             abi,
+            judging,
             audit_trust,
         }) => Ok(ParseArgsResult::EvolveSearch {
             baseline,
@@ -1504,6 +1569,7 @@ pub fn parse_args(args: &[String]) -> Result<ParseArgsResult, String> {
             min_output,
             max_output,
             abi,
+            judging,
             audit_trust,
         }),
         Some(Command::EvolveLive(args)) => Ok(ParseArgsResult::EvolveLive(args)),

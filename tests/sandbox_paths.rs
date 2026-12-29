@@ -18,6 +18,9 @@ def main() -> i64 {
     if act == "list" { println(join(readdir(path), ",")) }
     if act == "mkdir" { println(to_str(make_dir(path))) }
     if act == "remove" { println(to_str(remove_file(path))) }
+    if act == "delete" { println(to_str(delete_file(path))) }
+    if act == "move" { println(to_str(move_file(path, getenv("IRIS_CASE_TO")))) }
+    if act == "fetch" { println(to_str(replace_file(getenv("IRIS_CASE_TO"), path))) }
     if act == "copy" { println(to_str(copy_file(path, getenv("IRIS_CASE_TO")))) }
     0
 }
@@ -119,6 +122,14 @@ fn a_policy_follows_paths_to_where_they_lead() {
         ("read", "in/private/p.txt", refused),
         ("read", "in/link/../private/p.txt", refused),
         ("write", "in/later.txt", refused),
+        ("delete", "in/link/secret.txt", refused),
+        ("delete", "out/secret.txt", refused),
+        ("move", "out/secret.txt", refused),
+        ("move", "in/link/secret.txt", refused),
+        ("fetch", "out/copy.txt", refused),
+        ("fetch", "in/later.txt", refused),
+        // `in/copy.txt` is there from the copy above.
+        ("move", "in/a.txt", "err(\"cannot move"),
     ];
     if cfg!(windows) {
         cases.push(("read", "IN/A.TXT", "ok(\"inside\")"));

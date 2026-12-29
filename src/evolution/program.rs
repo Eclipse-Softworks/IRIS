@@ -32,12 +32,14 @@ use crate::interp::{InterpOptions, IrValue};
 use crate::ir::module::{IrModule, STATE_INIT_FN};
 use crate::ir::types::{DType, IrType};
 
-use super::audit::{EvolutionAuditLog, EvolutionEventKind};
+use super::audit::{EvolutionAuditLog, EvolutionEvent, EvolutionEventKind};
+use super::judge::{FreshTrials, Judge, ProgramSide};
 use super::manifest::{GatewayConcurrency, HostAbi, ProgramManifest};
 use super::{
-    append_event, enforce_resources, measure_resources, pass_gate, pass_gate_with_constitution,
-    record_failed_gate, sha256_hex, validate_reachable_safe_subset, EvolutionError, EvolutionGate,
-    GateEvidence, ResourceLimits, ResourceUsage, TrustedConstitution,
+    append_event, enforce_resources, fresh_evidence, measure_resources, pass_gate,
+    pass_gate_with_constitution, record_failed_gate, sha256_hex, validate_reachable_safe_subset,
+    EvolutionError, EvolutionGate, GateEvidence, ResourceLimits, ResourceUsage,
+    TrustedConstitution,
 };
 
 pub const PROGRAM_POLICY_SCHEMA: &str = "iris-evolution-program-policy/1";
@@ -137,8 +139,35 @@ pub struct ProgramPromotionReceipt {
     pub policy_hash: String,
     pub resources: ResourceUsage,
     pub metrics: ProgramMetrics,
+    /// The fresh trials, when the coordinator has a judge.
+    pub fresh: Option<FreshTrials>,
     pub handoff: StateHandoff,
     pub gates: Vec<GateEvidence>,
+}
+
+impl ProgramPromotionReceipt {
+    /// The audit record of an automatic undo of this promotion.
+    pub(super) fn undone_event(
+        &self,
+        restored: u64,
+        handoff: &StateHandoff,
+        reason: &str,
+    ) -> EvolutionEvent {
+        let mut event = EvolutionEvent::new(EvolutionEventKind::RolledBack, &self.candidate_hash);
+        event.generation = Some(restored);
+        event.constitution_hash = Some(self.constitution_hash.clone());
+        event.policy_hash = Some(self.policy_hash.clone());
+        event.decision = Some("automatic live watchdog rollback".into());
+        event.evidence.insert(
+            "rolled_back_generation".into(),
+            self.swap.generation.to_string(),
+        );
+        event.evidence.insert("reason".into(), reason.to_owned());
+        event
+            .evidence
+            .insert("carried".into(), handoff.carried.join(","));
+        event
+    }
 }
 
 /// The single authority that can activate or roll back generations of one
@@ -156,6 +185,7 @@ pub struct ProgramCoordinator {
     /// gateways hold a shared read lock while `Exclusive` gateways and state
     /// handoffs/rollbacks hold the write lock.
     calls: RwLock<()>,
+    judge: Option<Arc<Judge>>,
 }
 
 fn gate(gate: EvolutionGate, detail: impl Into<String>) -> EvolutionError {
@@ -202,7 +232,21 @@ impl ProgramCoordinator {
             active: Mutex::new(None),
             modules: Mutex::new(BTreeMap::new()),
             calls: RwLock::new(()),
+            judge: None,
         })
+    }
+
+    /// Make every candidate also solve fresh tasks from `judge`, and do better
+    /// than the running version. Without a judge the gates know a candidate
+    /// only by the given scenarios, which it can have learned by heart.
+    pub fn set_judge(&mut self, judge: Arc<Judge>) -> Result<(), EvolutionError> {
+        judge.check_program()?;
+        self.judge = Some(judge);
+        Ok(())
+    }
+
+    pub fn judge(&self) -> Option<&Judge> {
+        self.judge.as_deref()
     }
 
     pub fn hot_swap(&self) -> &HotSwapEngine {
@@ -724,9 +768,12 @@ impl ProgramCoordinator {
             run_scenarios(&baseline, &self.manifest, scenarios, options)
         );
         let metrics = compare_outputs(scenarios, &baseline_outputs, &candidate_outputs);
+        // 0 improved steps asked for: as good is good enough, as for a rewrite.
+        let ties = self.policy.min_improved_steps == 0;
         if metrics.compared_steps == 0
             || metrics.improved_steps < self.policy.min_improved_steps
-            || metrics.candidate_error >= metrics.baseline_error
+            || metrics.candidate_error > metrics.baseline_error
+            || (metrics.candidate_error == metrics.baseline_error && !ties)
         {
             let error = gate(
                 EvolutionGate::ShadowCanary,
@@ -747,6 +794,23 @@ impl ProgramCoordinator {
             );
             return Err(error);
         }
+        let fresh = match &self.judge {
+            None => None,
+            Some(judge) => Some(
+                self.try_fresh(judge, ties, &baseline, &module, &constitution_allows)
+                    .map_err(|(error, seed)| {
+                        // Only the audit log learns which tasks they were.
+                        record_failed_gate(
+                            audit.as_deref_mut(),
+                            &candidate_hash,
+                            &policy_hash,
+                            EvolutionGate::ShadowCanary,
+                            &format!("{error} (trial seed {seed})"),
+                        );
+                        error
+                    })?,
+            ),
+        };
         pass_gate(
             &mut gates,
             audit.as_deref_mut(),
@@ -754,13 +818,14 @@ impl ProgramCoordinator {
             &policy_hash,
             EvolutionGate::ShadowCanary,
             &format!(
-                "exact {}/{} vs baseline {}/{}; error {} vs {}",
+                "exact {}/{} vs baseline {}/{}; error {} vs {}{}",
                 metrics.candidate_exact,
                 metrics.compared_steps,
                 metrics.baseline_exact,
                 metrics.compared_steps,
                 metrics.candidate_error,
-                metrics.baseline_error
+                metrics.baseline_error,
+                fresh_evidence(fresh.as_ref())
             ),
         )?;
 
@@ -856,9 +921,55 @@ impl ProgramCoordinator {
             policy_hash,
             resources,
             metrics,
+            fresh,
             handoff,
             gates,
         })
+    }
+
+    /// Both programs solve the judge's fresh tasks, each from its first state.
+    fn try_fresh(
+        &self,
+        judge: &Judge,
+        ties: bool,
+        old: &IrModule,
+        new: &IrModule,
+        allows: &dyn Fn(&ScenarioStep, &Value) -> bool,
+    ) -> Result<FreshTrials, (EvolutionError, u64)> {
+        let options = self.options();
+        let step = |gateway: &str, input: &Value| ScenarioStep {
+            gateway: gateway.to_owned(),
+            input: input.clone(),
+            expected: None,
+        };
+        let restart = |module: &IrModule| {
+            crate::interp::init_program_state(module, options)
+                .map_err(|error| interp_error("initialising program state", error))
+        };
+        let call = |module: &IrModule, gateway: &str, input: &Value| {
+            call_gateway(
+                module,
+                &self.manifest,
+                &step(gateway, input),
+                options,
+                "a fresh trial",
+            )
+        };
+        let result = judge.try_program(
+            ties,
+            &ProgramSide {
+                restart: &|| restart(old),
+                call: &|gateway, input| call(old, gateway, input),
+            },
+            &ProgramSide {
+                restart: &|| restart(new),
+                call: &|gateway, input| call(new, gateway, input),
+            },
+            &|gateway, input, reply| allows(&step(gateway, input), reply),
+        );
+        crate::interp::reset_program_state(old);
+        crate::interp::reset_program_state(new);
+        result
     }
 
     /// Roll back to the generation `receipt` replaced. That generation still

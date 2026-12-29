@@ -330,6 +330,11 @@
       "expected": ""
     },
     {
+      "path": "projects/autonomous_evolution_lab/judge.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
       "path": "examples/03_types/macros.iris",
       "mode": "dual",
       "expected": "macros: ok"
@@ -445,12 +450,22 @@
       "expected": ""
     },
     {
+      "path": "projects/evolving_cart_controller/candidates/lqr_with_gap.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
       "path": "projects/evolving_cart_controller/candidates/lqr_saturated.iris",
       "mode": "module",
       "expected": ""
     },
     {
       "path": "projects/evolving_turtle/ros2_plant.iris",
+      "mode": "module",
+      "expected": ""
+    },
+    {
+      "path": "projects/evolving_turtle/model.iris",
       "mode": "module",
       "expected": ""
     },

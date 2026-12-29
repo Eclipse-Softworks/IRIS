@@ -1,0 +1,28 @@
+// The saturated optimal law with a fault that no given case shows: at rest four
+// metres from the target it stops pushing. It drives well in nearly every task,
+// so it can pass the fresh trials. On the step from 1 m to 5 m it stands still
+// while the controller before would have moved, and the swap is undone.
+def saturate(u: f64) -> f64 effect pure {
+    return if u > 10.0 { 10.0 } else { if u < -10.0 { -10.0 } else { u } }
+}
+
+def policy(error: f64, velocity: f64) -> f64 effect pure {
+    if abs(error - 4.0) < 0.1 && abs(velocity) < 0.05 { return 0.0 }
+    return saturate(4.340176623413436 * error - 3.4653432951749576 * velocity)
+}
+
+def test_policy() -> i64 effect throw {
+    assert(policy(1.0, 0.0) == 4.340176623413436);
+    assert(policy(50.0, 0.0) == 10.0);
+    assert(policy(-50.0, 0.0) == -10.0);
+    return 0
+}
+
+def test_transaction_rollback() -> i64 effect alloc, transaction {
+    val state: list<i64> = list()
+    push(state, 10);
+    transaction_begin();
+    push(state, 99);
+    transaction_rollback();
+    return if list_len(state) == 1 && list_get(state, 0) == 10 { 0 } else { 1 }
+}

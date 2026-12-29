@@ -34,10 +34,12 @@ use serde_json::{json, Value};
 use super::audit::{EvolutionAuditLog, EvolutionEvent, EvolutionEventKind};
 use super::auth::{AuthIdentity, AuthVerifier, ControlPlaneAuth};
 use super::constitution::CompiledConstitution;
+use super::judge::Judge;
 use super::live_worker::SandboxedProgramHost;
 use super::manifest::HostAbi;
 use super::program::{ProgramCoordinator, ProgramPolicy, ProgramPromotionReceipt, Scenario};
 use super::tls::{TlsServerConfig, TransportStream};
+use super::watch::OutcomeWatch;
 use super::{EvolutionError, TrustedConstitution};
 use crate::ir::module::IrModule;
 
@@ -82,6 +84,9 @@ pub struct ServeOptions {
     pub min_improved_steps: usize,
     pub compiled_constitution: Option<Arc<CompiledConstitution>>,
     pub watchdog: LiveWatchdogConfig,
+    /// Sets fresh tasks for every upgrade. With `rate` it also gives each live
+    /// reply a cost, and an upgrade whose replies cost more is undone.
+    pub judge: Option<Arc<Judge>>,
     pub live_sandbox: Option<crate::sandbox::ResourceLimits>,
 }
 
@@ -100,6 +105,7 @@ impl Default for ServeOptions {
             min_improved_steps: ProgramPolicy::default().min_improved_steps,
             compiled_constitution: None,
             watchdog: LiveWatchdogConfig::default(),
+            judge: None,
             live_sandbox: None,
         }
     }
@@ -263,6 +269,7 @@ struct Shared {
     max_keep_alive_requests: usize,
     watchdog_cfg: LiveWatchdogConfig,
     watchdog: Mutex<WatchdogWindow>,
+    outcomes: Mutex<OutcomeWatch>,
     auth: AuthVerifier,
     tls_enabled: bool,
     live_sandbox_enabled: bool,
@@ -391,7 +398,11 @@ pub fn serve_with_hot_swap(
     } else {
         None
     };
-    let coordinator = ProgramCoordinator::with_hot_swap_config(policy, config.manifest, hot_swap)?;
+    let mut coordinator =
+        ProgramCoordinator::with_hot_swap_config(policy, config.manifest, hot_swap)?;
+    if let Some(judge) = options.judge {
+        coordinator.set_judge(judge)?;
+    }
     let installed = coordinator.install_baseline(config.baseline)?;
 
     let listener = TcpListener::bind((options.bind.as_str(), config.port))
@@ -448,6 +459,7 @@ pub fn serve_with_hot_swap(
             generation: installed.generation,
             ..Default::default()
         }),
+        outcomes: Mutex::new(OutcomeWatch::new(installed.generation)),
         auth: AuthVerifier::new(options.control_auth),
         tls_enabled: tls_server_cfg.is_some(),
         live_sandbox_enabled: options.live_sandbox.is_some(),
@@ -973,7 +985,11 @@ fn route(
     let is_data_route = request.method == "POST" && path.starts_with("/call/");
     let is_admin_route = matches!(
         (request.method.as_str(), path),
-        ("GET", "/status") | ("POST", "/upgrade") | ("POST", "/rollback") | ("POST", "/shutdown")
+        ("GET", "/status")
+            | ("POST", "/upgrade")
+            | ("POST", "/rollback")
+            | ("POST", "/outcome")
+            | ("POST", "/shutdown")
     );
     match role {
         ListenerRole::DataOnly if is_admin_route => {
@@ -1022,6 +1038,18 @@ fn route(
                 peer_cert_sha256,
             ) {
                 Ok(identity) => rollback(&identity, shared),
+                Err(err) => reply(err.status, json!({ "error": err.detail })),
+            }
+        }
+        ("POST", "/outcome") => {
+            match shared.auth.verify(
+                &request.method,
+                path,
+                &request.headers,
+                &request.body,
+                peer_cert_sha256,
+            ) {
+                Ok(_) => outcome(&request.body, shared),
                 Err(err) => reply(err.status, json!({ "error": err.detail })),
             }
         }
@@ -1302,17 +1330,92 @@ fn observe_live_outcome(
         }
     };
 
-    let Some(reason) = trigger_reason else {
+    if let Some(reason) = trigger_reason {
+        undo_generation(shared, generation, gateway, constitution_ok, &reason);
         return;
-    };
+    }
+    // Nothing is broken; is the result as good as before?
+    let rated = shared
+        .coordinator
+        .judge()
+        .filter(|_| overall_ok)
+        .and_then(|judge| judge.rate(gateway, input, output));
+    if let Some(Ok(cost)) = rated {
+        let _ = note_outcome(shared, generation, gateway, cost);
+    }
+}
 
+/// Takes the cost of a piece of work that `generation` did. When it shows that
+/// the last upgrade made things worse, that is undone, and the reason returned.
+fn note_outcome(
+    shared: &Shared,
+    generation: u64,
+    source: &str,
+    cost: f64,
+) -> Result<Option<String>, String> {
+    let worse = shared
+        .outcomes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .record(generation, cost)?;
+    Ok(worse.filter(|reason| undo_generation(shared, generation, source, true, reason)))
+}
+
+/// `POST /outcome` with `{"cost": 1.5, "generation": 2}`: what came of earlier
+/// work, told by whoever learns of it. Without a generation it is the running one.
+fn outcome(body: &[u8], shared: &Shared) -> Response {
+    let told: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let Some(cost) = told["cost"].as_f64() else {
+        return reply(
+            400,
+            json!({ "error": "expected {\"cost\": number, \"generation\": number}" }),
+        );
+    };
+    let running = || shared.coordinator.lease().ok().map(|l| l.generation());
+    let generation = match &told["generation"] {
+        Value::Null => running(),
+        given => given.as_u64().filter(|given| {
+            shared
+                .outcomes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .knows(*given)
+        }),
+    };
+    let Some(generation) = generation else {
+        return reply(400, json!({ "error": "there is no such generation" }));
+    };
+    if !shared.watchdog_cfg.enabled {
+        return reply(409, json!({ "error": "the watchdog is off" }));
+    }
+    match note_outcome(shared, generation, "outcome", cost) {
+        Ok(reason) => reply(
+            200,
+            json!({
+                "undone": reason.is_some(),
+                "reason": reason,
+                "generation": running(),
+            }),
+        ),
+        Err(error) => reply(400, json!({ "error": error })),
+    }
+}
+
+/// Rolls `generation` back if it is still the active one.
+fn undo_generation(
+    shared: &Shared,
+    generation: u64,
+    gateway: &str,
+    allowed: bool,
+    reason: &str,
+) -> bool {
     let mut admin = shared.admin.lock().unwrap_or_else(|p| p.into_inner());
     let Some(pos) = admin
         .promotions
         .iter()
         .rposition(|r| r.swap.generation == generation)
     else {
-        return;
+        return false;
     };
     let receipt = admin.promotions[pos].clone();
     let mut obs = EvolutionEvent::new(EvolutionEventKind::Observation, &receipt.candidate_hash);
@@ -1321,46 +1424,42 @@ fn observe_live_outcome(
     obs.policy_hash = Some(receipt.policy_hash.clone());
     obs.decision = Some(format!("watchdog triggered rollback: {reason}"));
     obs.evidence.insert("gateway".into(), gateway.to_owned());
-    obs.evidence.insert("reason".into(), reason.clone());
-    obs.evidence
-        .insert("allowed".into(), constitution_ok.to_string());
+    obs.evidence.insert("reason".into(), reason.to_owned());
+    obs.evidence.insert("allowed".into(), allowed.to_string());
     let _ = admin.audit.append(obs);
 
-    if let Ok(Some((restored_gen, handoff))) = shared
+    let Ok(Some((restored_gen, handoff))) = shared
         .coordinator
         .rollback_if_active_generation(generation, &receipt)
-    {
-        if let Some(host) = &shared.live_host {
-            let _ = host.rollback_if_active_generation(generation);
-        }
-        admin.promotions.remove(pos);
-        let mut rb = EvolutionEvent::new(EvolutionEventKind::RolledBack, &receipt.candidate_hash);
-        rb.generation = Some(restored_gen);
-        rb.constitution_hash = Some(receipt.constitution_hash.clone());
-        rb.policy_hash = Some(receipt.policy_hash.clone());
-        rb.decision = Some("automatic live watchdog rollback".into());
-        rb.evidence
-            .insert("rolled_back_generation".into(), generation.to_string());
-        rb.evidence.insert("reason".into(), reason.clone());
-        rb.evidence
-            .insert("carried".into(), handoff.carried.join(","));
-        let _ = admin.audit.append(rb);
-        shared
-            .metrics
-            .rollbacks_total
-            .fetch_add(1, Ordering::Relaxed);
-        shared
-            .metrics
-            .auto_rollbacks_total
-            .fetch_add(1, Ordering::Relaxed);
-        shared.record(
-            ServeEventKind::RolledBack,
-            Some(restored_gen),
-            format!(
-                "generation {generation} auto-rolled back to generation {restored_gen}: {reason}"
-            ),
-        );
+    else {
+        return false;
+    };
+    if let Some(host) = &shared.live_host {
+        let _ = host.rollback_if_active_generation(generation);
     }
+    shared
+        .outcomes
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .rolled_back(restored_gen);
+    admin.promotions.remove(pos);
+    let _ = admin
+        .audit
+        .append(receipt.undone_event(restored_gen, &handoff, reason));
+    shared
+        .metrics
+        .rollbacks_total
+        .fetch_add(1, Ordering::Relaxed);
+    shared
+        .metrics
+        .auto_rollbacks_total
+        .fetch_add(1, Ordering::Relaxed);
+    shared.record(
+        ServeEventKind::RolledBack,
+        Some(restored_gen),
+        format!("generation {generation} auto-rolled back to generation {restored_gen}: {reason}"),
+    );
+    true
 }
 
 fn status(shared: &Shared) -> Response {
@@ -1587,6 +1686,11 @@ fn upgrade(body: &[u8], identity: &AuthIdentity, shared: &Shared) -> Response {
                 }
             }
             shared
+                .outcomes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .promoted(receipt.swap.generation);
+            shared
                 .metrics
                 .promotions_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -1630,6 +1734,7 @@ fn upgrade(body: &[u8], identity: &AuthIdentity, shared: &Shared) -> Response {
                     "candidate_exact": receipt.metrics.candidate_exact,
                     "baseline_exact": receipt.metrics.baseline_exact,
                 },
+                "fresh": receipt.fresh,
             });
             let generation = receipt.swap.generation;
             admin.promotions.push(receipt);
@@ -1672,6 +1777,11 @@ fn rollback(identity: &AuthIdentity, shared: &Shared) -> Response {
                     return reply(500, json!({ "error": err.to_string() }));
                 }
             }
+            shared
+                .outcomes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .rolled_back(generation);
             let mut event =
                 EvolutionEvent::new(EvolutionEventKind::RolledBack, &receipt.candidate_hash);
             event.generation = Some(generation);

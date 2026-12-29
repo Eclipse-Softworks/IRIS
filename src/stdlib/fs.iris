@@ -90,3 +90,41 @@ pub def copy_file(src: &str, dst: &str) -> result<bool, str> effect fs, alloc {
         _ => err(concat("A transaction cannot copy a file with zero bytes: ", src)),
     }
 }
+
+extern def iris_fs_delete(path: str) -> i64 effect fs
+extern def iris_fs_move(from: str, to: str, replace: i64) -> i64 effect fs
+
+/// Delete a file. The error says why it is still there. A link is deleted, not
+/// what it leads to; a folder is refused, and so is any file inside a
+/// transaction, which could not take it back.
+pub def delete_file(path: &str) -> result<bool, str> effect fs, alloc {
+    when iris_fs_delete(path) {
+        0 => ok(true),
+        1 => err("cannot delete " + path + ": no such file"),
+        2 => err("cannot delete " + path + ": it is a folder"),
+        4 => err("cannot delete " + path + ": a transaction is open"),
+        _ => err("cannot delete " + path + ": it is in use, or not permitted"),
+    }
+}
+
+def moved(outcome: i64, src: &str, dst: &str) -> result<bool, str> effect alloc {
+    val what = "cannot move " + src + " to " + dst + ": "
+    when outcome {
+        0 => ok(true),
+        1 => err(what + "no such file"),
+        2 => err(what + "one of them is a folder"),
+        3 => err(what + "there is a file already"),
+        5 => err(what + "a transaction is open"),
+        _ => err(what + "it is in use, not permitted, or on another drive"),
+    }
+}
+
+/// Move or rename a file, to where nothing is yet: a file at `dst` is never
+/// overwritten. Both must be on the same drive.
+pub def move_file(src: &str, dst: &str) -> result<bool, str> effect fs, alloc { moved(iris_fs_move(src, dst, 0), src, dst) }
+
+/// Move `src` to `dst`, in the place of the file that may be there, in one step:
+/// anybody who opens `dst` finds the old file or the new one, whole. To change a
+/// file without a moment in which it is incomplete, write the new version beside
+/// it and move it over the old one with this.
+pub def replace_file(src: &str, dst: &str) -> result<bool, str> effect fs, alloc { moved(iris_fs_move(src, dst, 1), src, dst) }

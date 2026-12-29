@@ -3,6 +3,7 @@
 
 use iris::codegen::hot_swap::HotSwapConfig;
 use iris::evolution::audit::EvolutionAuditLog;
+use iris::evolution::judge::DEFAULT_TRIALS;
 use iris::evolution::live::{run_live_with_training, LiveConfig, LiveEventKind};
 use iris::evolution::{
     compile_candidate, ControlCanaryCase, EvolutionPolicy, FloatSearchConfig, PolicyAbi,
@@ -53,6 +54,10 @@ fn trial(seed: u64, noisy: bool) -> Result<String, Box<dyn std::error::Error>> {
             ..EvolutionPolicy::default()
         },
         realtime: false,
+        model: None,
+        trials: DEFAULT_TRIALS,
+        trial_seed: None,
+        watch_result: true,
     };
     let root = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)

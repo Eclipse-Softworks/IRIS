@@ -1,8 +1,8 @@
 //! The flagship run: a robot in a ROS 2 simulator whose controller is
 //! replaced while it drives (projects/evolving_turtle). turtlesim is the
-//! plant; `iris evolve-live` refuses an allocating candidate, promotes an
-//! unclamped one and rolls it back when it exceeds the speed limit, promotes
-//! the saturated one, and verifies the audit chain.
+//! plant; `iris evolve-live` refuses an allocating candidate, refuses an
+//! unclamped one because it exceeds the speed limit in a fresh trial on the
+//! model, promotes the saturated one, and verifies the audit chain.
 //!
 //! Needs turtlesim, the IRIS ROS 2 bridge (iris_ros2.dll / libiris_ros2.so in
 //! the repository root) and LLVM ORC; without them the test says so and
@@ -125,6 +125,8 @@ fn a_ros2_robot_keeps_driving_while_its_controller_evolves() {
         .arg("evolve-live")
         .arg("--plant")
         .arg(project.join("ros2_plant.iris"))
+        .arg("--model")
+        .arg(project.join("model.iris"))
         .arg("--baseline")
         .arg(project.join("baseline.iris"))
         .arg("--candidate")
@@ -169,11 +171,10 @@ fn a_ros2_robot_keeps_driving_while_its_controller_evolves() {
     assert!(output.status.success(), "evolve-live failed:\n{text}");
     for line in [
         "rejected        with_history",
-        "promoted        lqr_unclamped",
-        "rolled back     generation 2",
+        "rejected        lqr_unclamped",
         "promoted        lqr_saturated",
         "audit chain verified",
-        "2 promoted, 1 rejected, 1 rolled back; active generation 3",
+        "1 promoted, 2 rejected, 0 rolled back; active generation 2",
     ] {
         assert!(
             text.contains(line),
@@ -183,11 +184,11 @@ fn a_ros2_robot_keeps_driving_while_its_controller_evolves() {
     // The saturated law settles the last two moves on the real simulator.
     let settled = text
         .lines()
-        .filter(|l| l.contains("after") && l.trim_end().ends_with('3'))
+        .filter(|l| l.contains("after") && l.trim_end().ends_with('2'))
         .count();
     assert!(
         settled >= 2,
-        "the last setpoints did not settle under generation 3:\n{text}"
+        "the last setpoints did not settle under generation 2:\n{text}"
     );
 }
 
