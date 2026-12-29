@@ -859,7 +859,8 @@ val k = 7 % n
 `;` is still accepted everywhere and needed to put two statements on one
 line: `val a = 1; val b = 2`. Without it the program is rejected (E0005).
 IRIS has no operators `&`, `|`, `^`, `<<` and `>>` between two values; use
-`band`, `bor`, `bxor`, `shl` and `shr`. The last expression of a block, with no `;` after it, is the block's
+`band`, `bor`, `bxor`, `shl` and `shr`. It has no `**` either (E0005): the power is
+`pow(x, y)`, and `a * *b` multiplies by what the reference `b` points to. The last expression of a block, with no `;` after it, is the block's
 value.
 
 ### 6.1 Immutable Binding (val)

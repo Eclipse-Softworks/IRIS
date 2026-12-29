@@ -1,0 +1,24 @@
+// expect: ok
+
+// `**` between two values is refused, but these stars are not a power.
+def scale(a: i64, b: &i64) -> i64 { a * *b }
+
+def through_two(p: &i64) -> i64 {
+    val q = &p;
+    **q
+}
+
+def double(p: &mut i64) -> i64 {
+    val before = *p
+    *p = 2 * *p
+    before
+}
+
+def main() -> i64 {
+    var n = 5
+    assert(scale(3, &n) == 15)
+    assert(through_two(&n) == 5)
+    double(&mut n)
+    assert(n == 10)
+    0
+}

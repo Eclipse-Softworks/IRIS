@@ -306,6 +306,18 @@ fn improve_one(
     error
 }
 
+/// `2 ** 3`, a power in other languages. Read as `2 * (*3)` it would be 6 without a word, so
+/// `**` between two values is refused. `a * *b` multiplies by what `b` refers to.
+pub(super) fn no_power_operator(stars: Span) -> ParseError {
+    rich(
+        "E0005",
+        Diagnostic::error("IRIS has no `**` operator")
+            .with_primary_span(stars.start.0, stars.end.0, None)
+            .with_help("the power is `pow(x, y)`")
+            .with_help("to multiply by what a reference `b` points to, write `a * *b`; if a new statement starts here, end the one before with `;`"),
+    )
+}
+
 fn rich(code: &'static str, diag: Diagnostic) -> ParseError {
     ParseError::rich(code, diag)
 }
