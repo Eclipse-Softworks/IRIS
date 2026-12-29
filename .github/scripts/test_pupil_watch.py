@@ -43,7 +43,7 @@ class Results(unittest.TestCase):
             return self.prs
         if path == "repos/team/iris/issues/3/comments":
             return self.comments
-        self.fail(endpoint)
+        raise AssertionError(endpoint)
 
     def finish(self, attempt=1):
         self.watch.finished({"workflow_run": {"id": 117, "run_attempt": attempt}})

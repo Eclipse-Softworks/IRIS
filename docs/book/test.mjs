@@ -64,7 +64,7 @@ try {
   }
   assert.deepEqual(errors,[]);
   console.log(`Checked ${articles.length} articles and ${blocks.length} code blocks across six widths.`);
-} finally { await browser.close() }
+} finally { await browser.close(); }
 
 // Opt in to static checks only. Examples include UI, hardware and network code.
 if (process.env.IRIS_BIN) {
@@ -79,5 +79,5 @@ if (process.env.IRIS_BIN) {
       assert.equal(p.status,0,b.content+'\n'+p.stderr);
     }
     console.log(`Checked ${mains.length} standalone IRIS programs.`);
-  } finally { rmSync(tmp,{recursive:true,force:true}) }
+  } finally { rmSync(tmp,{recursive:true,force:true}); }
 }

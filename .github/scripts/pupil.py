@@ -394,7 +394,8 @@ def report_health():
         parser.error("--dry-run requires --retry-failed")
     report = health(args.repo, branch=args.branch)
     if args.retry_failed:
-        return retry_branch(report, dry_run=args.dry_run)
+        retry_branch(report, dry_run=args.dry_run)
+        return
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as summary:
             print(health_markdown(report), file=summary)

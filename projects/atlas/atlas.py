@@ -227,6 +227,7 @@ def profile(args):
         if not isinstance(data, dict):
             raise ValueError("invalid profile")
         return data
+    return None
 
 
 def train(args):

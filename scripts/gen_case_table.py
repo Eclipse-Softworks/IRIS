@@ -27,7 +27,7 @@ L=[f"/* Case mappings of Unicode {unicodedata.unidata_version} beyond ASCII, for
 for name,rs,ls in (("UPPER",up,upl),("LOWER",lo,lol)):
     for a,b,s,d in rs: L.append(f"IRIS_{name}(0x{a:X}, 0x{b:X}, {s}, {d})")
     for c,t in ls: L.append(f"IRIS_{name}_LONG(0x{c:X}, "+", ".join(f"0x{x:X}" if x else "0" for x in t)+")")
-open(sys.argv[1],'w',newline='\n').write("\n".join(L)+"\n")
+with open(sys.argv[1],'w',newline='\n') as table_file: table_file.write("\n".join(L)+"\n")
 print(unicodedata.unidata_version,len(up),len(upl),len(lo),len(lol))
 # check
 def back(rs,ls):

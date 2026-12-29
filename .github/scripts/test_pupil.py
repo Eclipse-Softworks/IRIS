@@ -50,7 +50,7 @@ class Commands(unittest.TestCase):
             return {"workflow_runs": [self.run]}
         if endpoint.startswith("repos/team/iris/actions/runs/117/jobs?"):
             return {"jobs": self.jobs}
-        self.fail(endpoint)
+        raise AssertionError(endpoint)
 
     def command(self, command="r+ aaaaaaaaaaaa"):
         return self.bot.execute("@pupil " + command, "dev")
