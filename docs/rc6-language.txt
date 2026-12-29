@@ -894,7 +894,7 @@ explain E0901
 explain E0902
 explain W0005
 explain W0006
-stdlib-api sha256 b2274bb49f57c4cc640731405da8a97866118633360e345dddd9403dd26add69
+stdlib-api sha256 3e8e4c7a4b05b23cb338d41a72c8066f5b16cfa7ee6205f2d7d3a4f258e69912
 symbol ! Bang
 symbol != NotEq
 symbol % Percent

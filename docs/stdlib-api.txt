@@ -423,8 +423,10 @@ std.evolve pub def evolve_call ( host : & EvolveHost , gateway : & str , input_j
 std.evolve pub def evolve_close ( host : & EvolveHost ) -> i64 effect io
 std.evolve pub def evolve_fill ( template : & str , numbers : & list < f64 > ) -> str effect alloc
 std.evolve pub def evolve_generation ( host : & EvolveHost ) -> i64 effect io
+std.evolve pub def evolve_judge ( host : & EvolveHost , judge_source : & str , trials : i64 ) -> result < i64 , str > effect io , alloc
 std.evolve pub def evolve_open ( manifest_json : & str , baseline_source : & str , constitution_text : & str , scenarios_json : & str , audit_path : & str , ) -> result < EvolveHost , str > effect io , alloc
 std.evolve pub def evolve_propose ( host : & EvolveHost , candidate_source : & str ) -> str effect io , alloc
+std.evolve pub def evolve_report ( host : & EvolveHost , cost : f64 ) -> result < bool , str > effect io , alloc
 std.evolve pub def evolve_rollback ( host : & EvolveHost ) -> str effect io , alloc
 std.evolve pub def evolve_search ( host : & EvolveHost , tries : i64 , next : | i64 , EvolveOutcome | -> str ) -> list < EvolveOutcome > effect io , alloc
 std.evolve pub def evolve_try ( host : & EvolveHost , candidate_source : & str ) -> EvolveOutcome effect io , alloc
@@ -501,13 +503,16 @@ std.fmt pub def zero_pad_int ( n : i64 , width : i64 ) -> str effect alloc
 std.fs
 std.fs pub def append_text ( path : & str , content : & str ) -> result < bool , str > effect fs , alloc
 std.fs pub def copy_file ( src : & str , dst : & str ) -> result < bool , str > effect fs , alloc
+std.fs pub def delete_file ( path : & str ) -> result < bool , str > effect fs , alloc
 std.fs pub def file_close_stream ( f : & File ) -> result < bool , str > effect fs , alloc
 std.fs pub def file_open_stream ( path : & str , mode : & str ) -> result < File , str > effect fs , alloc
 std.fs pub def file_read_stream ( f : & File , bytes : i64 ) -> result < str , str > effect fs , alloc
 std.fs pub def file_write_stream ( f : & File , data : & str ) -> result < bool , str > effect fs , alloc
+std.fs pub def move_file ( src : & str , dst : & str ) -> result < bool , str > effect fs , alloc
 std.fs pub def path_exists ( path : & str ) -> bool effect fs , alloc
 std.fs pub def read_lines ( path : & str ) -> result < list < str > , str > effect fs , alloc
 std.fs pub def read_text ( path : & str ) -> result < str , str > effect fs , alloc
+std.fs pub def replace_file ( src : & str , dst : & str ) -> result < bool , str > effect fs , alloc
 std.fs pub def write_text ( path : & str , content : & str ) -> result < bool , str > effect fs , alloc
 std.fs pub record File { handle : i64 , }
 std.heap
@@ -1727,13 +1732,17 @@ std.time pub def format_clock ( epoch_ms : i64 ) -> str effect alloc
 std.time pub def format_date ( epoch_ms : i64 ) -> str effect alloc
 std.time pub def format_duration ( ms : i64 ) -> str effect alloc
 std.time pub def format_iso8601 ( epoch_ms : i64 ) -> str effect alloc
+std.time pub def format_zone ( minutes : i64 ) -> str effect alloc
 std.time pub def is_leap_year ( year : i64 ) -> bool
+std.time pub def local_datetime ( epoch_ms : i64 ) -> DateTime effect time
+std.time pub def local_now ( ) -> DateTime effect time
 std.time pub def month_name ( m : i64 ) -> str
 std.time pub def now_ms ( ) -> i64 effect time
 std.time pub def now_s ( ) -> i64 effect time
 std.time pub def sleep ( ms : i64 ) -> i64 effect time
 std.time pub def stopwatch_start ( ) -> i64 effect time
 std.time pub def stopwatch_stop ( start : i64 ) -> i64 effect time
+std.time pub def zone_minutes ( epoch_s : i64 ) -> i64 effect time
 std.time pub record DateTime { year : i64 , month : i64 , day : i64 , hour : i64 , minute : i64 , second : i64 , millisecond : i64 , day_of_week : i64 , }
 std.time pub record Duration { days : i64 , hours : i64 , minutes : i64 , seconds : i64 , millis : i64 , total_ms : i64 , }
 std.tls

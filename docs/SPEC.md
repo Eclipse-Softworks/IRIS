@@ -616,7 +616,8 @@ E0202:
 | `<` `<=` `>` `>=` | numbers, `bool`, `str`, `grad<T>`, choices whose variants hold nothing, in the order they are declared, and tuples of these, compared from the first element on |
 
 A record or choice can implement more operators with a trait, such as `impl Add
-for V`. `list_sort`, `list_sorted`, `list_min` and `list_max` order by `<`, that of
+for V`. An `impl Ord` needs only `lt`: `>`, `<=` and `>=` follow from it unless it
+has methods for them. `list_sort`, `list_sorted`, `list_min` and `list_max` order by `<`, that of
 an `impl Ord` too, and equal elements keep their order.
 
 ### 5.4 Unary Operations
@@ -1647,6 +1648,9 @@ times the size of the pattern.
 `cwd`, `list_dir`, `mkdir`, `remove_file`, `path_join`, `env_get`,
 `env_set`, `exec_cmd`, `pid`, `exit_code`, `type_of`
 
+`remove_file` answers only whether it worked. `delete_file`, `move_file` and
+`replace_file` of `std.fs` say why not.
+
 ### 17.8 Random
 
 `random`, `random_range`, `uuid`
@@ -1665,6 +1669,9 @@ times the size of the pattern.
 ### 17.11 Date/Time
 
 `datetime_now`, `datetime_timestamp`, `datetime_format`
+
+These are UTC, as is `std.time` except for `local_now`, `local_datetime` and
+`zone_minutes`, which know the time zone of the computer.
 
 ---
 

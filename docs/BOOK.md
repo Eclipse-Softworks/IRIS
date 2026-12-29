@@ -523,7 +523,7 @@ Double-quoted string literals support five escape sequences:
 
 No other escape codes (such as `\'` or `\0`) are accepted inside string literals; an unrecognized escape triggers compile error `E0003`. In a raw string a backslash is only a backslash, which suits Windows paths and regular expressions: `r"C:\temp\new"`.
 
-An f-string can include a field, a function call, or an arithmetic expression. Use a format specifier after the expression to control how the value appears.
+An f-string can include a field, a function call, or an arithmetic expression. Use a format specifier after the expression to control how the value appears. A text inside the braces needs `\"` for its quotes, as in `f"{join(names, \", \")}"`, or a name of its own before.
 
 ```iris
 record Reading { label: str, ratio: f64 }
@@ -1240,7 +1240,7 @@ def main() -> i64 {
 }
 ```
 
-Lists of records can be sorted when the record says what `<` means. Equal elements keep their order:
+Lists of records can be sorted when the record says what `<` means. `>`, `<=` and `>=` follow from it. Equal elements keep their order:
 
 ```iris
 record Task { priority: i64, title: str }
@@ -2413,7 +2413,11 @@ def main() -> i64 {
 }
 ```
 
-In `std.fs`, high-level helpers (`read_text`, `write_text`, `append_text`, `read_lines`, `copy_file`) and buffered streams (`file_open_stream`, `file_read_stream`, `file_write_stream`, `file_close_stream`) return `result<..., str>` so filesystem permission errors or missing paths never fail silently.
+In `std.fs`, high-level helpers (`read_text`, `write_text`, `append_text`, `read_lines`, `copy_file`, `move_file`, `replace_file`, `delete_file`) and buffered streams (`file_open_stream`, `file_read_stream`, `file_write_stream`, `file_close_stream`) return `result<..., str>` so filesystem permission errors or missing paths never fail silently.
+
+`move_file` never overwrites a file; `replace_file` does, in one step. To change a file without a moment in which it is incomplete, write the new version beside it and move it over the old one with `replace_file`.
+
+Times in `std.time` are UTC, except for `local_now()` and `local_datetime(ms)`, which give what calendar and clock on the wall show, and `zone_minutes(seconds)`, the difference between the two.
 
 ---
 
@@ -3131,8 +3135,38 @@ A system that updates its own logic in production cannot rely on guesswork or un
 3. **Gate 3 — Deterministic tests**: candidate tests execute cleanly inside the bounded interpreter/sandbox without hangs or assertion traps.
 4. **Gate 4 — Transactional rollback**: `test_transaction_rollback()` passes, proving speculative mutation restoration works cleanly.
 5. **Gate 5 — Safety constitution**: SHA-256-pinned immutable safety rules (`--constitution` + `--constitution-sha256`) and `--min-output` / `--max-output` / `--bound` invariants evaluate every candidate input/output pair outside candidate code.
-6. **Gate 6 — Shadow canary**: baseline and candidate run identical canary cases; promotion requires strictly improved pass counts and lower aggregate error.
+6. **Gate 6 — Shadow canary**: baseline and candidate run identical canary cases; promotion requires strictly improved pass counts and lower aggregate error. With `--judge` both also solve fresh tasks that nobody could know before.
 7. **Gate 7 — Verified activation & audit chain**: LLVM ORC JIT compiles the verified candidate, atomically activates a lease-guarded generation (preserving 8 rollback generations by default via `HotSwapLease`), and appends a canonical hash-chained JSONL entry verified against an independently stored `--audit-head` checkpoint (with optional HMAC-SHA256 authentication).
+
+**Give the gates a judge.** The canary cases stay the same for every candidate, so a candidate can learn them by heart and pass with a perfect score. A judge is a small program of yours that makes up tasks and measures what came of them:
+
+```iris
+// Tasks: triple a number that nobody saw before.
+record World { asked: i64, off: f64, done: bool }
+
+def begin(seed: i64) -> World { World { asked: seed % 601 - 300, off: 0.0, done: false } }
+def observe(w: World) -> i64 { w.asked }
+def advance(w: World, answer: i64) -> World {
+    World { asked: w.asked, off: abs((answer - 3 * w.asked) to f64), done: true }
+}
+def done(w: World) -> bool { w.done }
+def cost(w: World) -> f64 { w.off }
+
+def main() -> i64 {
+    // What the gates do with a policy that answers `3 * x`:
+    var w = begin(41)
+    while !done(w.clone()) {
+        val x = observe(w.clone())
+        w = advance(w, 3 * x)
+    }
+    assert(cost(w) == 0.0)
+    0
+}
+```
+
+`iris evolve ... --judge judge.iris` gives each candidate 16 tasks from a new secret seed. The running version solves the same ones, and the candidate has to do better: at least 1 % less cost in total, more trials won than lost, and none that goes far worse. A task may take many turns, such as a drive from one place to another; then the question is not whether each answer looked right, but whether it arrived.
+
+**After the swap the results are watched.** `iris evolve-live` lets the replaced controller drive a copy of the plant beside the real one and undoes the swap when the new one falls clearly behind. `iris evolve-serve` compares the cost of the work before and after an upgrade, from the judge's `rate` function or from reports to `POST /outcome`. A program does both with `evolve_judge` and `evolve_report` of `std.evolve`.
 
 A program keeps its state across an upgrade. Every top-level `var` that the new version declares with the same type is carried over before the switch, and a rollback can take the current values back. This works for numbers, text, lists, maps, options, results, tuples, fixed arrays, records and choices in any combination, and for what an `atomic` or a `mutex` holds. Functions, `dyn` values, channels, tasks, tensors and records with a `drop` start afresh, and the receipt names them. A variable that changes its type is refused at Gate 2: give the new one a new name. In a scenario you can set the state as JSON. An upgrade has to do better than the running version in at least one scenario step. `--min-improved-steps 0` also accepts one that does as well, such as a rewrite. [Governed evolution](governed-evolution.md) has the details.
 
@@ -3140,6 +3174,7 @@ Related subcommands extend governed evolution across continuous loops (`iris evo
 
 #### Common Mistakes
 
+- **Evolving without a judge**: the gates then know a candidate only by the cases you gave, and `iris evolve` says so. A candidate that is perfect on them can be useless everywhere else.
 - **Expecting `std.meta` inside a standalone `iris build` binary**: compiler-hosted metaprogramming returns `meta_available() == false` in AOT binaries; run hosted edits with `IRIS_FORCE_INTERP=1` or drive evolution via `iris evolve` / `crates/iris_ffi`.
 - **Storing `--audit` and `--audit-head` in the same untrusted directory**: for production threat models, store `--audit-head` checkpoints and HMAC keys in an isolated trust domain.
 

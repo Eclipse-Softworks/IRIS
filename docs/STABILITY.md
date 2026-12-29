@@ -80,6 +80,19 @@ The other programs of the Benchmarks Game read and write raw bytes, which IRIS c
 do. For them `std.buffer` has `input_bytes`, `output_bytes`, `bytes_of_text` and
 `text_of_bytes`, with four internal functions behind them. Nothing that existed changed.
 
+### Fifth exception (2026-12-29)
+
+The maintainer ordered these additions to the library and the evolution commands:
+
+- `evolve_judge` and `evolve_report` in `std.evolve`, with `--judge` and the options that
+  belong to it on `iris evolve`, `evolve-search` and `evolve-serve`, and `--model`,
+  `--trials` and `--no-result-watch` on `evolve-live`
+  ([judging by the result](governed-evolution.md#judging-by-the-result));
+- `delete_file`, `move_file` and `replace_file` in `std.fs`;
+- `zone_minutes`, `local_datetime`, `local_now` and `format_zone` in `std.time`.
+
+Nothing that was there changed its name or signature.
+
 Run the focused checks from the repository root.
 
 ```sh

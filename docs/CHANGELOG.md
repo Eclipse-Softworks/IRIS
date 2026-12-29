@@ -6,7 +6,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 
 ---
 
-## Unreleased
+## [1.1.0-rc6] — 2026-12-29
+
+A release candidate: complete, frozen and not yet signed. Everything below since
+[1.0.0-rc3](https://github.com/Eclipse-Softworks/IRIS/releases/tag/v1.0.0-rc3) belongs to it.
 
 - Language features are frozen at 1.1.0-rc6 for [final stabilization](STABILITY.md#final-stabilization). Regression checks now compare the compiler and standard library against the reviewed RC6 inventory. Thirteen library modules are [an exception](#learning-planning-and-device-modules-2026-12-25).
 
@@ -18,6 +21,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **`std.telemetry` is new:** a clock in microseconds, meters with percentiles, rates, and the processor time and memory of the program. See the [reference](stdlib-reference.md#telemetry).
 - **`ui_native_camera_timing`** tells how old the newest camera picture is and how many were lost. The small picture from `ui_native_camera_sample_grid` has less noise.
 - **VS Code extension 1.3.0** completes and explains the standard library, starts programs without the debugger when there is no breakpoint, and has snippets that all compile.
+
+### Self-evolution is judged by the result (2026-12-29)
+
+- **Fresh, secret tasks for every candidate.** The given cases never change, so a candidate that had learned them by heart passed all seven gates; one such controller drove its cart 66 m off the track. `iris evolve`, `evolve-search --promote` and `evolve-serve` take `--judge`, a small IRIS program that sets new random tasks, lets the running version and the candidate solve the same ones, and measures what came of them. `iris evolve-live` does this without a judge, on a copy of its plant. [How it works](governed-evolution.md#judging-by-the-result).
+- **An upgrade whose results are worse is undone,** also when it breaks no rule. `evolve-live` lets the replaced controller drive a copy beside the real one; `evolve-serve` compares the cost of the work before and after (`rate` in the judge, or `POST /outcome`); a program has `evolve_judge` and `evolve_report` in `std.evolve`.
+- **`evolve-live` refuses more than before.** A controller that would leave the rating is now found in its trials and never drives. For a plant that acts on the outside world give a `--model`. `--search` also offers its law kept within the rating.
+- **`--min-improved-steps 0` works.** It should accept a version that does as well as the running one, but refused every one with an equal score.
+- **In Rust** `ServeOptions`, `LiveConfig` and the two promotion receipts have new fields.
 
 ### Upgrades, ROS 2, debugging and a faster interpreter (2026-12-27)
 
@@ -63,6 +74,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **Line charts have axes:** grid lines at round values, x values, and `x_label` for their name.
 - **Errors in short loops have a line again.** In native code, an index out of bounds in a loop that the compiler had unrolled was reported without its position.
 - **What a file gets through `pub bring` comes before the built-ins at any depth.** When a brought file called a function that reached it through two or more `pub bring`s, a built-in of the same name was meant instead: a call with a different number of arguments was refused (E0109), and one with the same number called the built-in without a word. If several files offer the name, the nearest one is meant, then the one brought first; it was the one with the longest file name. **This changes results** where a program got the built-in by mistake: with `std.ais` passed on, `clamp` is that module's, which leaves NaN as it is. To keep the built-in, bring the file with the other function without `pub` ([related](known-issues.md), #327).
+- **Files can be moved, replaced and deleted with `std.fs`:** `move_file` never overwrites, `replace_file` does it in one step, and `delete_file` says why a file is still there. (The built-in `remove_file` only answers `false`.)
+- **The time zone of the computer** is known to `std.time`: `local_now`, `local_datetime`, `zone_minutes` with summer time, and `format_zone`. Before, there was only UTC.
+- **`impl Ord` needs only `lt`.** `a > b`, `a <= b` and `a >= b` were refused with "has no order", although `a < b` worked.
+- **No false effect warning for a part of a tuple.** A function that ended in `pair().0` was said to have no right to the effects of `pair`.
+- **An f-string that ends inside its braces says so.** `f"{join(names, ", ")}"` gave an error about a missing `;` further on, and `f"{x"` was accepted.
 - **What a pattern or a loop finds through `&mut` can be changed.** `if let some(s) = &mut newest { s.offset = 0.5 }`, the same in `when` and `while let`, and `for s in &mut sensors { s.offset = 0.5 }` changed a copy that was then thrown away, without a word. The change reaches the value now, also for numbers and texts (`*n = 5`), nested patterns, and when the name is lent to a function. So does the one in `f(&mut (*p).part)`. **This changes results** where a program relied on that by mistake. A closure or a thread that uses a name changed this way is refused (E0128). See [the book](BOOK.md) and [issue 329](known-issues.md).
 - **A function or method that gets a variable of the top level with `&mut` changes it.** With `var n: i64 = 1` at the top of a file, `more(&mut n)` and, for a record, `p.grow(5)` changed a copy that was then thrown away, without a word: only lists and maps kept the change, and fields and elements lost it too. **This changes results** where a program relied on that by mistake. `val r = &mut n` of such a variable is refused (E0128): use the variable itself. Several threads that change one through `&mut` are found now (E0108).
 - **Compiling the same program again gives the same output,** also when a function reads several maps with a default (`map_get(m, "x") ?? 0`). The places on the stack for these values came in another order in each run of the compiler. What the programs do was never affected.
@@ -275,7 +291,7 @@ Details and limits in [known issues #148–#152](known-issues.md).
 - **`static_assert(cond, message?)` and `const_assert` work in source.** The VS Code extension already offered them, but a call failed with E0100 ("cannot find"): only the compile-time evaluator's unit test knew them. The condition is checked when the program compiles; a false one, or one only known at run time, is the new error **E0130**; nothing runs. They go inside a function. *Freeze inventory:* this adds the completions `static_assert` and `const_assert` and `iris explain E0130` to [rc6-language.txt](rc6-language.txt).
 - **The compile-time evaluator computes what the program computes.** A `return` inside an `if` or a loop now leaves the function, an assignment inside an `if` reaches the variable outside it, a block's bindings end with it, and a called `const def` no longer sees its caller's locals. Before, `static_assert` would have reported wrong answers for such `const def`s; until now the evaluator was used only for `[T; N]` lengths.
 
-## 1.1.0-rc6 (local candidate, 2026-12-18)
+## 1.1.0-rc6, the local candidate of 18 December 2026
 
 ### Compatibility, performance and installation
 

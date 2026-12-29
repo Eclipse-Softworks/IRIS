@@ -2,7 +2,7 @@
 
 The results below belong to the candidates of 24 and 25 December. The source has changed since, and later changes are not covered by them. Files under `dist/` are local builds and are not part of the repository.
 
-This is a local, unsigned candidate. Stable promotion remains on hold. The [verification guide](rc6-verification.md) and [promotion criteria](STABILITY.md#evidence-for-stable-promotion) still apply.
+These candidates were local and unsigned. `v1.1.0-rc6`, published on GitHub, is a later one; its evidence are the workflow runs of its commit. It is unsigned, too. Stable promotion remains on hold. The [verification guide](rc6-verification.md) and [promotion criteria](STABILITY.md#evidence-for-stable-promotion) still apply.
 
 ## 25 December: current candidate
 
@@ -27,7 +27,7 @@ This candidate replaces the one of 24 December. Its compiler has SHA-256 `147c80
 - The coverage checks did not require the ONNX, TensorFlow and LibTorch libraries.
 - `std.serial` and `std.ros2` have not controlled real hardware ([known issue #74](known-issues.md)).
 - The type agreement figures under "Source and type checking" were not measured again.
-- Nobody outside the project has reviewed or tested it. It is unsigned and unpublished.
+- Nobody outside the project has reviewed or tested it. It is unsigned, and was not published.
 
 Hold the stable release until the remaining [promotion criteria](STABILITY.md#evidence-for-stable-promotion) are met.
 

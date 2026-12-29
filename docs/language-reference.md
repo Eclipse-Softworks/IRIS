@@ -363,8 +363,8 @@ val pos = find(s, "ll")            // some(2)
 val msg = format("x={}, y={}", x, y)
 ```
 
-An f-string interpolates any expression, and a `:` after it gives either a
-type to convert to or a format:
+An f-string interpolates any expression, whose own texts are written with `\"`, and a
+`:` after it gives either a type to convert to or a format:
 
 ```iris
 f"{x:.2f}"      // two decimals: 1.23
