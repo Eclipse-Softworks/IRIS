@@ -1,7 +1,12 @@
 # IRIS and the C programs of the Benchmarks Game
 
 The ten programs of the [Computer Language Benchmarks Game](https://benchmarksgame-team.pages.debian.net/benchmarksgame/)
-at its own sizes: IRIS against the C programs of that website, which are [here](c) unchanged.
+at its own sizes, comparing IRIS with the [C programs](c) from the website.
+
+The 28 December 2026 measurements used the original C sources. Since then,
+`knucleotide-gcc-1.c` checks for truncated output and `mandelbrot-gcc-1.c` checks
+image dimensions and buffer sizes. The latter accepts positive widths divisible
+by eight, including both benchmark sizes.
 
 <!-- results -->
 IRIS is faster than the fastest C program in 10 of 10. Medians of 9 runs or more on 2026-12-28: AMD Ryzen 7 5800HS with Radeon Graphics, 16 threads, Windows 10.0.26300, iris 1.1.0-rc6, gcc 16.2.0.

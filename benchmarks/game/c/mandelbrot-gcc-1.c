@@ -8,6 +8,8 @@
   modified by Samy Al Bahra (use GCC atomic builtins)
 */
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
@@ -20,6 +22,7 @@ typedef int v4si __attribute__ ((vector_size(16))); /* vector of four ints */
 #define NWORKERS 8
 
 int w, h;
+static size_t row_bytes;
 v2df zero = { 0.0, 0.0 };
 v2df four = { 4.0, 4.0 };
 v2df nzero;
@@ -39,7 +42,7 @@ static void * worker(void *_args) {
 	y = __sync_fetch_and_add(&y_pick, 1);
         if (y >= h)
             return NULL;
-        data = &whole_data[(w >> 3) * (int)y];
+        data = &whole_data[row_bytes * (size_t)y];
 
         for(bit_num=0,x=0;x<w;x+=2)
         {
@@ -73,13 +76,6 @@ static void * worker(void *_args) {
                 byte_acc = 0;
             }
         }
-
-        if(bit_num&7) {
-            byte_acc <<= (8-w%8);
-            bit_num += 8;
-            data[bit_num>>3] = byte_acc;
-            byte_acc = 0;
-        }
     }
 }
 
@@ -91,21 +87,35 @@ int main (int argc, char **argv)
 
     nzero = -zero;
 
-    w = h = atoi(argv[1]);
+    // The benchmark writes complete bytes and workers claim one extra row each.
+    if (argc != 2)
+        return EXIT_FAILURE;
+    char *end;
+    long size = strtol(argv[1], &end, 10);
+    if (*end || size <= 0 || size > INT_MAX - NWORKERS || size % 8)
+        return EXIT_FAILURE;
+    w = h = (int)size;
+    row_bytes = (size_t)w / 8;
+    if ((size_t)h > SIZE_MAX / row_bytes)
+        return EXIT_FAILURE;
 
     inverse_w = 2.0 / w;
     inverse_h = 2.0 / h;
 
     y_pick = 0;
-    whole_data = malloc(w * (w >> 3));
+    whole_data = malloc(row_bytes * (size_t)h);
+    if (!whole_data)
+        return EXIT_FAILURE;
 
     for (i = 0; i < NWORKERS; i++)
-        pthread_create(&ids[i], NULL, worker, NULL);
+        if (pthread_create(&ids[i], NULL, worker, NULL))
+            return EXIT_FAILURE;
     for (i = 0; i < NWORKERS; i++)
-        pthread_join(ids[i], NULL);
+        if (pthread_join(ids[i], NULL))
+            return EXIT_FAILURE;
 
     printf("P4\n%d %d\n",w,h);
-    fwrite(whole_data, h, w >> 3, stdout);
+    fwrite(whole_data, row_bytes, (size_t)h, stdout);
 
     free(whole_data);
 

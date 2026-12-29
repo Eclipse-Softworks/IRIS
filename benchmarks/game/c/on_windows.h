@@ -1,5 +1,5 @@
 /* What the C programs of the Benchmarks Game expect of Linux, for Windows (MinGW). The
- * runner includes it before each of them; the programs themselves are not changed.
+ * runner includes this header before each program.
  *
  * - Standard input and output carry bytes. By default Windows changes line ends, which
  *   costs time and breaks pictures.

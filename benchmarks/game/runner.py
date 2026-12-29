@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares IRIS with the C programs of the Benchmarks Game, at its sizes.
 
-The C programs are those of the website, unchanged, built with its flags. Every program
+The C programs use the website's flags. See README.md for local safety checks. Every program
 first has to print the official output for the small official input, and at full size what
 the others print. Then they run in random order, their output thrown away as on the website.
 The time is that of the whole process.

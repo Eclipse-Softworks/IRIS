@@ -3738,7 +3738,7 @@ Take a number out of a list before the inner loop, as here. Every index into a l
 
 #### IRIS Next to C
 
-[`benchmarks/game`](../benchmarks/game/README.md) has the ten programs of the Benchmarks Game at its own sizes, next to the unchanged C programs of that website. These are the times of the whole programs on a laptop with eight cores and Windows, on 28 December 2026:
+On 28 December 2026 we ran the ten [Benchmarks Game programs](../benchmarks/game/README.md) at the website's sizes against the original C programs. The times cover each whole program on a Windows laptop with eight cores.
 
 | Program | What it does | IRIS | Fastest C program |
 |---|---|--:|--:|
