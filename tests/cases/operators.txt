@@ -225,3 +225,47 @@ def main() -> i64 {
 --- refused
 E0202 at 2:13: `str` has no `-`
 E0202 at 3:13: `bool` has no `*`
+
+=== an order needs only `lt`
+--- main.iris
+record Day { n: i64, note: str }
+impl Ord for Day { def lt(self: &Day, other: &Day) -> bool { self.n < other.n } }
+def main() -> i64 {
+    val a = Day { n: 1, note: "a" }
+    val b = Day { n: 2, note: "b" }
+    println(f"{a < b} {a > b} {a <= b} {a >= b}")
+    println(f"{b < a} {b > a} {b <= a} {b >= a}")
+    println(f"{a < a} {a > a} {a <= a} {a >= a}")
+    println(a.note + b.note)
+    0
+}
+--- prints
+true false true false
+false true false true
+false false true true
+ab
+
+=== a method for one direction is used for that one only
+--- main.iris
+copy record V { x: i64 }
+impl Ord for V {
+    def lt(self: &V, other: &V) -> bool { self.x < other.x }
+    def ge(self: &V, other: &V) -> bool { println("ge"); self.x >= other.x }
+}
+def main() -> i64 {
+    val a = V { x: 1 }
+    val b = V { x: 2 }
+    println(f"{a >= b} {a <= b} {a > b}")
+    0
+}
+--- prints
+ge
+false true false
+
+=== an order without `lt` is none
+--- main.iris
+copy record V { x: i64 }
+impl Ord for V { def le(self: &V, other: &V) -> bool { self.x <= other.x } }
+def main() -> i64 { println(V { x: 1 } > V { x: 2 }); 0 }
+--- refused
+E0202 at 3:29: `V` has no order, so no `<` or `>`

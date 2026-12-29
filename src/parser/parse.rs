@@ -4979,10 +4979,25 @@ impl<'t> Parser<'t> {
                 }
                 let open = i + 1;
                 let mut close = raw.len();
-                for (j, ic) in chars.by_ref() {
-                    if ic == '}' {
-                        close = j;
-                        break;
+                // Braces of the expression's own, as in `{if a { 1 } else { 2 }}`,
+                // and those in a text `\"..\"`, which are only letters.
+                let mut depth = 0;
+                let mut inner_text = false;
+                while let Some((j, ic)) = chars.next() {
+                    match ic {
+                        '\\' => {
+                            if chars.next().is_some_and(|(_, c)| c == '"') {
+                                inner_text = !inner_text;
+                            }
+                        }
+                        _ if inner_text => {}
+                        '{' => depth += 1,
+                        '}' if depth == 0 => {
+                            close = j;
+                            break;
+                        }
+                        '}' => depth -= 1,
+                        _ => {}
                     }
                 }
                 let verbatim = &raw[open..close];
