@@ -124,8 +124,9 @@ impl Lowerer<'_> {
         )
     }
 
-    /// `lhs op rhs` for two tuples, if `op` asks for an order they have.
-    pub(super) fn lower_tuple_order(
+    /// `lhs op rhs` for two tuples, or for two records whose `impl Ord` has `lt`
+    /// but no method for `op`, if `op` asks for an order they have.
+    pub(super) fn lower_by_less(
         &mut self,
         op: AstBinOp,
         lhs: ValueId,
@@ -141,7 +142,9 @@ impl Lowerer<'_> {
             AstBinOp::CmpGe => (lhs, rhs, true),
             _ => return None,
         };
-        if !matches!(ty, IrType::Tuple(_)) || self.unordered_part(ty).is_some() {
+        if !matches!(ty, IrType::Tuple(_) | IrType::Struct { .. })
+            || self.unordered_part(ty).is_some()
+        {
             return None;
         }
         Some(self.less(first, second, ty, span).and_then(|less| {

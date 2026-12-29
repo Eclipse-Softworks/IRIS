@@ -1,3 +1,4 @@
+use crate::diagnostics::Diagnostic;
 use crate::error::ParseError;
 
 /// A byte offset within the source string.
@@ -937,15 +938,25 @@ impl<'src> Lexer<'src> {
     fn lex_fstring(&mut self, start: u32) -> Result<Spanned<Token>, ParseError> {
         self.advance(); // consume opening `"`
         let mut raw = String::new();
+        // Where the braces begin that are still open, and whether a text with
+        // `\"` around it has begun inside them, whose braces are only letters.
+        let mut open: Vec<u32> = Vec::new();
+        let mut inner_text = false;
         loop {
             match self.peek() {
                 None => return Err(ParseError::UnterminatedString { pos: start }),
                 Some(b'"') => {
+                    if let Some(&brace) = open.first() {
+                        return Err(open_brace(brace, self.pos as u32));
+                    }
                     self.advance();
                     break;
                 }
                 Some(b'\\') => {
                     self.advance();
+                    if self.peek() == Some(b'"') && !open.is_empty() {
+                        inner_text = !inner_text;
+                    }
                     match self.peek() {
                         Some(c @ (b'n' | b't' | b'r' | b'"' | b'\\')) => {
                             self.advance();
@@ -967,6 +978,13 @@ impl<'src> Lexer<'src> {
                     }
                 }
                 Some(_) => {
+                    match self.peek() {
+                        Some(b'{') if !inner_text => open.push(self.pos as u32),
+                        Some(b'}') if !inner_text => {
+                            open.pop();
+                        }
+                        _ => {}
+                    }
                     if let Some(ch) = self.advance_char() {
                         raw.push(ch);
                     }
@@ -1230,6 +1248,21 @@ impl<'src> Lexer<'src> {
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
+
+/// The text of an f-string ends at `quote`, inside of the braces that begin at
+/// `brace`.
+fn open_brace(brace: u32, quote: u32) -> ParseError {
+    ParseError::Diag {
+        code: "E0001",
+        diag: Box::new(
+            Diagnostic::error("the text ends inside `{`, before its `}`")
+                .with_code("E0001")
+                .with_primary_span(quote, quote + 1, Some("this quote ends the text".into()))
+                .with_secondary_span(brace, brace + 1, Some("this brace is still open".into()))
+                .with_help("a text inside of the braces needs `\\\"` for its quotes, or a name of its own before: `val t = ..`"),
+        ),
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -439,8 +439,8 @@ impl EffectChecker {
             | AstExpr::IntLit { .. }
             | AstExpr::FloatLit { .. }
             | AstExpr::BoolLit { .. }
-            | AstExpr::StringLit { .. }
-            | AstExpr::TupleIndex { .. } => {}
+            | AstExpr::StringLit { .. } => {}
+            AstExpr::TupleIndex { base, .. } => self.collect_callees_expr(base, callees),
             AstExpr::NullCoal { expr, default, .. } => {
                 self.collect_callees_expr(expr, callees);
                 self.collect_callees_expr(default, callees);
@@ -1665,6 +1665,17 @@ impl PureEval for Printer {
             "expected clean declared spawn, got diagnostics={:?}",
             ok_checker.errors
         );
+    }
+
+    #[test]
+    fn a_part_of_a_tuple_has_the_effects_of_the_tuple() {
+        let src =
+            "def pair() -> (i64, i64) effect io { (1, 2) }\ndef first() -> i64 { pair().0 }\n";
+        let ast = crate::parse_recovering(src).unwrap();
+        let mut checker = EffectChecker::new(false);
+        checker.run(&ast);
+        assert!(checker.errors.is_empty(), "{:?}", checker.errors);
+        assert!(checker.inferred["first"].contains("io"));
     }
 
     #[test]

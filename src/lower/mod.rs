@@ -7544,7 +7544,7 @@ impl<'m> Lowerer<'m> {
             }
         }
 
-        if let Some(ordered) = self.lower_tuple_order(op, lhs_val, rhs_val, &lhs_ty, span) {
+        if let Some(ordered) = self.lower_by_less(op, lhs_val, rhs_val, &lhs_ty, span) {
             return Ok((ordered?, IrType::Scalar(DType::Bool)));
         }
 

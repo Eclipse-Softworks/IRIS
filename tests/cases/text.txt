@@ -43,3 +43,24 @@ def main() -> i64 {
 }
 --- prints
 ["é", "", "é", "hi", "hi", "日本🙂"]
+
+=== a text inside the braces of an f-string
+--- main.iris
+def main() -> i64 {
+    println(f"{len(\"ab\")} {to_upper(\"a{b\")} {to_lower(\"C}\")} {1 + 1}")
+    val n = 3
+    println(f"{if n > 2 { \"many\" } else { \"few\" }} of {n}, {when n { 3 => 0.5, _ => 0.0 }:.2f}")
+    0
+}
+--- prints
+2 A{B c} 2
+many of 3, 0.50
+
+=== an f-string that ends inside its braces
+--- main.iris
+def main() -> i64 {
+    println(f"{to_upper("ab")}")
+    0
+}
+--- refused
+E0001 at 2:25: the text ends inside `{`, before its `}`
