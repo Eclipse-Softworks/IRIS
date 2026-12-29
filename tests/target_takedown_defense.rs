@@ -585,14 +585,12 @@ fn target_takedown_roe_http2_mtls_and_watchdog_rollback() {
     assert_eq!(eng_json["priority"], "STD");
     assert_eq!(eng_json["hmac"].as_str().unwrap().len(), 64);
 
-    let mut nonce_seq = 1u64;
-    let mut signed_h2_post = |cli: &mut H2TestClient<StreamOwned<ClientConnection, TcpStream>>,
-                              path: &str,
-                              body: &[u8]|
+    let signed_h2_post = |cli: &mut H2TestClient<StreamOwned<ClientConnection, TcpStream>>,
+                          path: &str,
+                          body: &[u8]|
      -> (u16, Option<u64>, Vec<u8>) {
-        nonce_seq += 1;
         let ts = unix_now_secs();
-        let nonce = format!("td-nonce-{nonce_seq}");
+        let nonce = format!("td-nonce-{:032x}", rand::random::<u128>());
         let hdrs =
             sign_control_request_ed25519(&signing_key, "aegis-ops", "POST", path, body, ts, &nonce);
         let refs: Vec<(&str, &str)> = hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();

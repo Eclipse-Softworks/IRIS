@@ -123,14 +123,15 @@ impl InferenceBackend for OnnxBackend {
 
             iris_tensor_free(iris_in);
 
-            if rc != 0 || outputs.is_null() || n_outputs == 0 {
-                if !outputs.is_null() {
-                    free(outputs as *mut c_void);
-                }
+            // The list of results belongs to us, whatever came of the run. Its
+            // first entry exists only if there is a result.
+            if rc != 0 || n_outputs == 0 {
+                free(outputs as *mut c_void);
                 return Err("ONNX session run failed".to_owned());
             }
-
-            let out_tensor = *outputs;
+            let Some(&out_tensor) = outputs.as_ref() else {
+                return Err("ONNX session run failed".to_owned());
+            };
             if out_tensor.is_null() {
                 free(outputs as *mut c_void);
                 return Err("ONNX session returned null output tensor".to_owned());
@@ -298,14 +299,15 @@ impl InferenceBackend for TfBackend {
 
             iris_tensor_free(iris_in);
 
-            if rc != 0 || outputs.is_null() || n_outputs == 0 {
-                if !outputs.is_null() {
-                    free(outputs as *mut c_void);
-                }
+            // The list of results belongs to us, whatever came of the run. Its
+            // first entry exists only if there is a result.
+            if rc != 0 || n_outputs == 0 {
+                free(outputs as *mut c_void);
                 return Err("TensorFlow run failed".to_owned());
             }
-
-            let out_tensor = *outputs;
+            let Some(&out_tensor) = outputs.as_ref() else {
+                return Err("TensorFlow run failed".to_owned());
+            };
             if out_tensor.is_null() {
                 free(outputs as *mut c_void);
                 return Err("TensorFlow returned null output tensor".to_owned());

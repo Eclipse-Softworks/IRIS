@@ -389,12 +389,10 @@ fn palantir_defense_edge_mtls_keepalive_constitution_and_live_rollback() {
     assert_eq!(v1_json["hmac"].as_str().unwrap().len(), 64);
 
     // Helper for signed + mTLS-pinned admin requests
-    let mut nonce_seq = 1u64;
-    let mut signed_post =
+    let signed_post =
         |conn: &mut KeepAliveTlsClient, path: &str, body: &[u8]| -> (u16, Option<u64>, Vec<u8>) {
-            nonce_seq += 1;
             let ts = unix_now_secs();
-            let nonce = format!("defense-nonce-{nonce_seq}");
+            let nonce = format!("defense-nonce-{:032x}", rand::random::<u128>());
             let hdrs = sign_control_request_ed25519(
                 &signing_key,
                 "defense-ops",
