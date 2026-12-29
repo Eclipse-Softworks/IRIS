@@ -110,7 +110,8 @@ static void generate_Frequencies_For_Desired_Length_Oligonucleotides(
 	  , (int (*)(const void *, const void *)) element_Compare);
 
 	// Print the frequencies for each oligonucleotide.
-	for(intnative_t output_Position=0, i=0; i<elements_Array_Size; i++){
+	size_t output_Position=0;
+	for(intnative_t i=0; i<elements_Array_Size; i++){
 
 		// Convert the key for the oligonucleotide to a string.
 		char oligonucleotide[desired_Length_For_Oligonucleotides+1];
@@ -121,10 +122,16 @@ static void generate_Frequencies_For_Desired_Length_Oligonucleotides(
 		oligonucleotide[desired_Length_For_Oligonucleotides]='\0';
 
 		// Output the frequency for oligonucleotide to output.
-		output_Position+=snprintf(output+output_Position
-		  , MAXIMUM_OUTPUT_LENGTH-output_Position, "%s %.3f\n", oligonucleotide
+		const size_t remaining=MAXIMUM_OUTPUT_LENGTH-output_Position;
+		const int written=snprintf(output+output_Position
+		  , remaining, "%s %.3f\n", oligonucleotide
 		  , 100.0f*elements_Array[i].value
 		  /(polynucleotide_Length-desired_Length_For_Oligonucleotides+1));
+		if(written<0 || (size_t)written>=remaining){
+			fputs("Cannot format benchmark frequencies\n", stderr);
+			exit(EXIT_FAILURE);
+		}
+		output_Position+=(size_t)written;
 	}
 
 	free(elements_Array);
