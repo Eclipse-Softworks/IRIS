@@ -949,8 +949,9 @@ jobs:
           path: release-files/SHA256SUMS.txt
 
   # ─────────────────────── Post-Release Publishing ─────────────────────────
+  # Release candidates go to the package managers and the extension stores, too.
   publish-extension:
-    if: needs.release.outputs.prerelease == 'false'
+    if: needs.release.result == 'success'
     name: Publish VS Code Extension (Marketplace & Open VSX)
     needs: [release]
     environment: release
@@ -992,7 +993,7 @@ jobs:
           npx --yes ovsx publish "$VSIX_FILE" -p "$OVSX_PAT"
 
   publish-package-managers:
-    if: needs.release.outputs.prerelease == 'false'
+    if: needs.release.result == 'success'
     name: Generate & Publish Package Manager Manifests
     needs: [release]
     environment: release

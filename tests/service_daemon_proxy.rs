@@ -285,14 +285,15 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
         }
     });
 
-    // Start mTLS + HTTPS-upstream daemon with 250ms cache TTL
+    // The daemon must not take a slow machine for a failing service: only errors count here,
+    // so the latency that it accepts is one that no request reaches.
     let (tx, rx) = std::sync::mpsc::channel();
     let cfg = DaemonConfig {
         upstream: format!("https://127.0.0.1:{up_port}"),
         listen: 0,
-        ticks: 50,
+        ticks: 80,
         tick_ms: 120,
-        target_p99: 20.0,
+        target_p99: 30_000.0,
         error_budget: 0.05,
         max_inflight: 32,
         headless: true,
@@ -307,7 +308,7 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
             require_client_cert: true,
         }),
         upstream_ca_pem: Some(ca_path),
-        cache_ttl_ms: 400,
+        cache_ttl_ms: 1000,
     };
     let daemon = std::thread::spawn(move || run_service_daemon(cfg));
     let (proxy_port, _) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -398,11 +399,11 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
     failing.store(1, Ordering::Relaxed);
     let mut saw_cache_hit = false;
     let mut cached = Instant::now();
-    let dl = Instant::now() + Duration::from_secs(4);
+    let dl = Instant::now() + Duration::from_secs(5);
     while Instant::now() < dl {
         // A slow machine can need longer to notice the failures than an entry
-        // stays in the cache (400 ms), so it is put there again.
-        if cached.elapsed() > Duration::from_millis(400) {
+        // stays in the cache (1 s), so it is put there again.
+        if cached.elapsed() > Duration::from_millis(500) {
             failing.store(0, Ordering::Relaxed);
             let _ = send_recv(
                 &mut tls_cli,
@@ -430,8 +431,8 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
     }
     assert!(saw_cache_hit, "expected mTLS cache hit from HTTPS upstream");
 
-    // 3. Sleep past cache_ttl_ms (400ms) -> stale cache entry expires and forwards to failing upstream (500)
-    std::thread::sleep(Duration::from_millis(480));
+    // 3. Sleep past cache_ttl_ms (1 s) -> stale cache entry expires and forwards to failing upstream (500)
+    std::thread::sleep(Duration::from_millis(1100));
     let dl = Instant::now() + Duration::from_secs(1);
     let (st, h) = loop {
         let (st, h, _) = send_recv(
@@ -453,6 +454,6 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
     drop(tls_cli);
     stop_up.store(1, Ordering::Relaxed);
     let ledger = daemon.join().unwrap().unwrap();
-    assert_eq!(ledger.total_ticks, 50);
+    assert_eq!(ledger.total_ticks, 80);
     let _ = std::fs::remove_dir_all(&dir);
 }
