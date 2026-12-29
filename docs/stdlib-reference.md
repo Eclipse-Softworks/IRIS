@@ -142,14 +142,24 @@ val ok2  = append_text("log.txt", "line\n")
 val ex   = path_exists("file.iris")       // bool
 val lns  = read_lines("data.txt")         // result<list<str>, str>
 val ok3  = copy_file("src.txt", "dst.txt")
+val ok4  = move_file("dst.txt", "old.txt")     // also gives a file another name
+val ok5  = replace_file("new.txt", "data.txt") // new.txt takes the place of data.txt
+val ok6  = delete_file("old.txt")
 ```
 
-**Functions:** `read_text`, `write_text`, `append_text`, `path_exists`, `read_lines`, `copy_file`, `file_open_stream`, `file_close_stream`, `file_read_stream`, `file_write_stream`
+**Functions:** `read_text`, `write_text`, `append_text`, `path_exists`, `read_lines`, `copy_file`, `move_file`, `replace_file`, `delete_file`, `file_open_stream`, `file_close_stream`, `file_read_stream`, `file_write_stream`
 
 `read_text` returns `result<str, str>`; `read_lines` returns
-`result<list<str>, str>`. Write, append, and copy return `result<bool, str>`.
+`result<list<str>, str>`. Write, append, copy, move, replace and delete return
+`result<bool, str>`.
 Handle `ok(value)` and `err(message)` explicitly. `path_exists` returns `bool`.
 These operations require `effect fs, io`.
+
+`move_file` never overwrites: a file at the new place is an error. `replace_file`
+does, in one step, so that anybody who opens the file finds the old one or the new
+one, whole. Both work on one drive only; use `copy_file` and `delete_file` between two.
+They work on files, not on folders. A transaction cannot take these three back and
+refuses them.
 
 ---
 
@@ -216,9 +226,18 @@ val t0  = stopwatch_start()
 val dur = stopwatch_stop(t0)    // elapsed ms
 val fmt = format_duration(dur)  // e.g. "1.23s" or "450ms"
 sleep(100)                      // sleep 100ms
+
+val here = local_now()          // calendar and clock on the wall: here.day, here.hour
+val zone = zone_minutes(s)      // minutes ahead of UTC, with summer time: 120
+val text = format_zone(zone)    // "+02:00"
 ```
 
-**Functions:** `now_ms`, `now_s`, `sleep`, `elapsed_ms`, `stopwatch_start`, `stopwatch_stop`, `format_duration`, `duration_from_ms`, `duration_from_secs`, `duration_to_ms`, `duration_add`, `is_leap_year`, `days_in_month`, `epoch_ms_to_datetime`, `datetime_to_epoch_s`, `format_iso8601`, `format_date`, `format_clock`, `month_name`, `day_name`
+**Functions:** `now_ms`, `now_s`, `sleep`, `elapsed_ms`, `stopwatch_start`, `stopwatch_stop`, `format_duration`, `duration_from_ms`, `duration_from_secs`, `duration_to_ms`, `duration_add`, `is_leap_year`, `days_in_month`, `epoch_ms_to_datetime`, `datetime_to_epoch_s`, `format_iso8601`, `format_date`, `format_clock`, `month_name`, `day_name`, `zone_minutes`, `local_datetime`, `local_now`, `format_zone`
+
+Everything else in this module is UTC. `local_datetime(ms)` gives the calendar and
+clock on the wall at another moment. The zone is the one the computer is set to; on Linux
+and macOS the variable `TZ` changes it for one program. A program for the browser (wasm)
+has none and gets UTC.
 
 ---
 
@@ -1725,14 +1744,37 @@ def tune(host: EvolveHost, template: str) -> i64 effect io, alloc {
 `evolve_search` gives `next` the reason why the last candidate was refused, for a
 search that learns from it, such as a language model or `cma_ask` of `std.ml`.
 
+The scenarios stay the same, so a candidate can learn them by heart. `evolve_judge`
+makes each one also solve fresh tasks, better than the running version, and
+`evolve_report` undoes an upgrade whose results are worse than before:
+
+```iris
+bring std.evolve
+
+def upgrade(host: &EvolveHost, judge: str, candidate: str) -> result<bool, str> effect io, alloc {
+    evolve_judge(host, judge, 16)?;                        // `judge` is a program: see the link
+    ok(evolve_try(host, candidate).accepted)
+}
+
+// `cost` is what came of one piece of work, such as the minutes it took; 0 is perfect.
+def finished(host: &EvolveHost, cost: f64) -> result<bool, str> effect io, alloc {
+    val undone = evolve_report(host, cost)?
+    if undone { println("the last upgrade made things worse and was undone") }
+    ok(undone)
+}
+```
+
+[Judging by the result](governed-evolution.md#judging-by-the-result) shows how to
+write a judge.
+
 **Records:** `EvolveHost`, `EvolveOutcome`
 
-**Functions:** `evolve_open`, `evolve_call`, `evolve_propose`, `evolve_rollback`, `evolve_generation`, `evolve_audit_verify`, `evolve_close`, `evolve_try`, `evolve_ask`, `evolve_undo`, `evolve_audit_count`, `evolve_search`, `evolve_fill`
+**Functions:** `evolve_open`, `evolve_call`, `evolve_propose`, `evolve_rollback`, `evolve_generation`, `evolve_audit_verify`, `evolve_close`, `evolve_try`, `evolve_ask`, `evolve_undo`, `evolve_audit_count`, `evolve_search`, `evolve_fill`, `evolve_judge`, `evolve_report`
 
 Limits: it needs the compiler, so it works in the interpreter and where the
 `iris_evolve_host` library is found: beside the program, beside the `iris` that started it, or
-where `IRIS_EVOLVE_LIB` says. It gives an error elsewhere. The scenarios
-decide what "better" means: what they do not test can get worse.
+where `IRIS_EVOLVE_LIB` says. It gives an error elsewhere. The scenarios and the
+judge decide what "better" means: what they do not test can get worse.
 
 ---
 

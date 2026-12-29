@@ -32,13 +32,95 @@ or flag on the governed coordinator and cannot weaken these seven gates.
    callback evaluates every candidate input/output pair outside candidate code.
 6. **Shadow canary** — baseline and candidate run on identical cases. Promotion
    requires a configured number of improved cases and lower aggregate absolute
-   error.
+   error. With a [judge](#judging-by-the-result) both also solve fresh tasks that
+   the candidate cannot know, and the candidate must do better there, too.
 7. **Verified activation** — LLVM ORC materializes the candidate, verifies its
    symbol/ABI, and atomically installs a new lease-safe generation.
 
 Post-activation observations carry the generation they observed. A violation
 uses generation-conditional rollback, so stale telemetry cannot roll back a
-newer deployment.
+newer deployment. A version whose results are worse than those of the version
+before it is undone as well: see [after the swap](#after-the-swap).
+
+## Judging by the result
+
+The given cases stay the same for every candidate, so a candidate can learn them
+by heart. One that did passes gate 6 with a perfect score and does anything at all
+elsewhere. So give the gates a *judge* (since rc6): a small program that sets tasks
+and says how well they went.
+
+```iris
+// Tasks: triple a number that nobody saw before.
+record World { asked: i64, off: f64, done: bool }
+
+def begin(seed: i64) -> World { World { asked: seed % 601 - 300, off: 0.0, done: false } }
+def observe(w: World) -> i64 { w.asked }
+def advance(w: World, answer: i64) -> World {
+    World { asked: w.asked, off: abs((answer - 3 * w.asked) to f64), done: true }
+}
+def done(w: World) -> bool { w.done }
+def cost(w: World) -> f64 { w.off }
+```
+
+```text
+iris evolve ... --judge judge.iris [--judge-sha256 <sha256>] [--trials 16]
+```
+
+- **Fresh and secret.** For each candidate the operating system gives a new seed,
+  and every trial gets a number from it. The seed goes into the audit log
+  (`--trial-seed` repeats those trials), but not into the reason that the candidate's
+  author gets.
+- **The result counts.** `observe` and `advance` take turns until `done`, so a task
+  can be a whole drive or conversation. `cost` measures what came of it: a distance, a
+  loss, the time it took. 0 is perfect, and it must not be negative.
+- **Same tasks for both.** The running version and the candidate solve the same
+  ones. The candidate must save at least 1 % of the total cost, win more trials than
+  it loses, and have no disaster: a trial that costs more than any did before, and more
+  than twice what the same task cost the running version.
+- **The rules hold there, too.** One answer in a trial that the constitution rejects
+  refuses the candidate.
+
+The judge is trusted: it needs no effect clauses and may use `std.json`. It
+must not reach the outside world or keep a top-level `var`, or the two
+versions would not get the same task. It works with every kind of candidate:
+
+| Candidate | `observe` returns | `advance` takes |
+| --- | --- | --- |
+| `i64` | `i64` | `i64` |
+| `f64:N` | `list<f64>` with N numbers | `f64` |
+| `record` | the policy's input record, with the same fields | its output record |
+| a program | a record with `gateway: str` and `input: str` (JSON) | the reply, `str` |
+
+`iris evolve`, `evolve-search --promote` and `evolve-serve` take `--judge`. Without
+it they say that the candidate is known only by the given cases, and the evidence of
+gate 6 reads "no fresh trials". `evolve-live` needs no judge, because its plant shows
+where a controller gets. In a program it is `evolve_judge` of `std.evolve`, and in Rust
+`EvolutionCoordinator::with_judge` and `ProgramCoordinator::set_judge`. An example is
+[`projects/autonomous_evolution_lab/judge.iris`](../projects/autonomous_evolution_lab/judge.iris).
+
+A judge is only as good as its tasks: what they leave out can still get worse.
+
+### After the swap
+
+A version can pass every gate and still do worse in service.
+
+- **`iris evolve-live`** lets the controller that was replaced drive a copy of the
+  plant beside the real one. For each new target both start from the same place. When
+  the real one falls clearly behind, the swap is undone. How far a controller may fall
+  behind for a while is taken from its own trials.
+- **`iris evolve-serve`** compares costs. A judge with
+  `def rate(gateway: str, input: str, reply: str) -> f64` gives each live reply one.
+  Whoever learns of the result later can report it with
+  `POST /outcome` and `{"cost": 12.5, "generation": 3}` (the reply to a call names its
+  generation). It takes at least 8 costs before and 8 after the swap. The upgrade is
+  undone when the mean is more than 1.25 times what it was and the difference is more
+  than chance (four standard errors). State is carried back, as with any rollback.
+- **`std.evolve`** has `evolve_report` for the same purpose.
+
+Every undo is in the audit log with its reason. A service cannot tell a worse
+version from harder work: when the requests themselves change right after an
+upgrade, it may be undone without fault. `--no-watchdog` and, for `evolve-live`,
+`--no-result-watch` turn this off.
 
 ## Audit model
 
@@ -202,7 +284,7 @@ iris evolve-live --plant plant.iris --baseline baseline.iris \
   --cases cases.json --constitution constitution.txt --constitution-sha256 <sha256> \
   --audit audit.jsonl --audit-head audit.head.json \
   --min-output=-10 --max-output 10 --setpoints 1,5,-2,3 --hold 8 --offer-every 4 \
-  [--require-allocation-free] [--realtime]
+  [--model model.iris] [--trials 16] [--require-allocation-free] [--realtime]
 ```
 
 Each control period the loop leases the active generation of
@@ -212,12 +294,19 @@ PlantState` (f64 fields `position, velocity, force, dt` in,
 Candidates are offered every `--offer-every` simulated seconds and must pass
 the seven gates before they are swapped in between two steps. With
 `--search`, a float search runs on a worker thread; its winner jumps the
-queue (in simulated time the loop waits for it at the first offer point, so
+queue, followed by the same law kept within the rating (in simulated time the loop waits for it at the first offer point, so
 the run is reproducible; with `--realtime` it is offered whenever it
 finishes). A promoted generation whose force leaves the
 `--min-output`/`--max-output` rating is rolled back in that step through the
 coordinator's generation-conditional rollback, and the step is recomputed
-with the restored generation; the baseline saturates instead. The run ends
+with the restored generation; the baseline saturates instead.
+
+As part of gate 6 each candidate drives a copy of the plant in `--trials` fresh
+trials, from a random place and speed to a random target within the range of the
+setpoints, and must get there better than the running controller. A plant that acts on
+the outside world, such as a robot, cannot be copied: give a model of it with
+`--model`, with the same `plant` function but only calculation in it. Without one the
+run says that there are no fresh trials and no watch on the result. The run ends
 with a per-setpoint table and a verified audit chain. The library form is
 `iris::evolution::live::run_live`. Worked example:
 [projects/evolving_cart_controller](../projects/evolving_cart_controller/README.md);
@@ -237,7 +326,7 @@ iris evolve-serve --manifest program.json --baseline v1.iris \
   [--bind 127.0.0.1] [--port 8787] [--admin-bind 127.0.0.1 --admin-port 8788] \
   [--tls-cert srv.pem --tls-key srv.key --tls-client-ca ca.pem] \
   [--admin-hmac-key-file K | --admin-ed25519-key id:hex --admin-mtls-pin sha256] \
-  [--live-sandbox] [--watchdog-max-traps 1] [--watchdog-max-error-rate 0.25]
+  [--judge judge.iris] [--live-sandbox] [--watchdog-max-traps 1] [--watchdog-max-error-rate 0.25]
 ```
 
 - **Split listeners, Keep-Alive, HTTP/2 & chunked framing**: `POST /call/<gateway>`
@@ -246,7 +335,7 @@ iris evolve-serve --manifest program.json --baseline v1.iris \
   response header) with RFC 7541 HPACK (static/dynamic tables and canonical
   Huffman), supporting concurrent `concurrency: "parallel"` gateways alongside
   serialized state-mutating gateways. When `--admin-port` is configured, `/upgrade`,
-  `/rollback`, `/status`, `/metrics`, and `/shutdown` are isolated onto the
+  `/rollback`, `/outcome`, `/status`, `/metrics`, and `/shutdown` are isolated onto the
   separate admin listener (`--allow-insecure-bind` is required for non-loopback
   binds without TLS).
 - **Control-plane authentication**: Mutating admin routes accept fail-closed
@@ -274,7 +363,8 @@ iris evolve-serve --manifest program.json --baseline v1.iris \
   binaries loading `iris_evolve_host` (`IRIS_EVOLVE_LIB`; fail-closed when
   absent or set to `none`) can embed a 7-gate coordinator via `bring std.evolve`
   (`evolve_open`, `evolve_call`, `evolve_propose`, `evolve_rollback`,
-  `evolve_generation`, `evolve_audit_verify`, `evolve_close`), while evolution
+  `evolve_generation`, `evolve_judge`, `evolve_report`, `evolve_audit_verify`,
+  `evolve_close`), while evolution
   candidates importing `std.evolve` are rejected at Gate 2. Paired with pure C
   HMAC-SHA256 / HKDF-SHA256 / ChaCha20-Poly1305 / Ed25519 primitives in
   `std.crypto` and native `rustls` `TlsListener`/`TlsStream` sockets in `std.net`

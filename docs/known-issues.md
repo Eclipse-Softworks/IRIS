@@ -8731,6 +8731,30 @@ if let some(c) = &mut app.cable { c.socket = 7 }
 
 **Verified** on both backends, with destructors and for leaks: `tests/cases/changed_in_patterns.txt`. No program in this repository relied on the old behaviour.
 
+## 330. A candidate that had learned the cases by heart passed all seven gates — **FIXED**
+
+Found 2026-12-29. A cart controller that was a table of the 25 given cases, and pushed to the left everywhere else, had a perfect score in the shadow canary. `iris evolve-live` promoted it, the cart ended 66 m from its target, and nothing undid that, because each force was within the rating. Three things were missing: tasks that a candidate cannot know, a look at the result instead of the single answers, and an undo when the result gets worse.
+
+**Fixed:** [judging by the result](governed-evolution.md#judging-by-the-result). `evolve-live` makes each candidate drive from 16 fresh random places to random targets, and lets the replaced controller go on beside the real one after a swap. The other commands and `std.evolve` take a judge, a program that sets such tasks.
+
+**Measured** on the cart: the table was refused in 40 of 40 runs. In 209 runs that swapped in a better controller, with random targets, none was undone without reason. `lqr_with_gap.iris`, which has a rare fault, was refused in 35 of 600 runs and undone in the other 565.
+
+**Limits:** without `--judge`, `iris evolve`, `evolve-search --promote` and `evolve-serve` still know a candidate only by the given cases; the first two say so. A fault that is rare enough can pass the trials: see `lqr_with_gap.iris` in `projects/evolving_cart_controller`, which the watch after the swap finds. A service cannot tell a worse version from harder requests. Trials run in the interpreter, also with `--validate sandbox`.
+
+**Verified** in `tests/evolution_judge.rs`, `tests/evolve_live_cli.rs`, `tests/evolution_cli.rs` and `tests/std_evolve_module.rs`, and with a ROS 2 robot in `tests/evolving_turtle.rs`.
+
+## 331. Small obstacles for a new program — **FIXED**
+
+Found 2026-12-29 by writing an accounting program from the documentation alone:
+
+- **`impl Ord` with only `lt`** gave `a < b`, but `a > b`, `a <= b` and `a >= b` were refused: "has no order, so no `<` or `>`". They follow from `lt` now, unless the `impl` has methods for them.
+- **A false warning E0308.** The effects of `pair()` were not counted in `pair().0`, so a function without an `effect` clause was warned about its own body.
+- **A quote inside the braces of an f-string** ends the text. The error stood at the next word and spoke of a missing `;`. It names the open brace now, and `f"{x"` is refused. Braces inside of the braces work, as in `f"{if n > 2 { 1 } else { 0 }}"`; the first `}` ended the expression before.
+- **Files and the time of day.** `std.fs` could not move, rename or delete a file, and every time was UTC. It has `move_file`, `replace_file` and `delete_file` now, and `std.time` has `local_now`, `local_datetime` and `zone_minutes` (`tests/cases/files.txt`, `tests/time_zone.rs`).
+
+**Verified** in `tests/cases/operators.txt`, `tests/cases/text.txt` and `src/pass/effect_checker.rs`.
+**Still open from the same attempt:** a result without a value (`result<unit, E>`) cannot be made, because `ok(())` is not a value. `iris test` compiles the program once for every test, and prints colour codes into a pipe.
+
 ## RC1 capability boundaries (2026-09-01)
 
 The following are deliberate supported boundaries rather than silent stubs:
