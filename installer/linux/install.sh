@@ -11,7 +11,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
-VERSION="1.1.0-rc6"
+VERSION="1.1.0-rc7"
 INSTALL_DIR="${IRIS_INSTALL_DIR:-$HOME/.iris}"
 BIN_DIR="$INSTALL_DIR/bin"
 

@@ -1387,7 +1387,7 @@ dependencies = [
 
 [[package]]
 name = "iris"
-version = "1.1.0-rc6"
+version = "1.1.0-rc7"
 dependencies = [
  "cc",
  "chacha20poly1305",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "iris_evolve_host"
-version = "1.1.0-rc6"
+version = "1.1.0-rc7"
 dependencies = [
  "iris",
  "serde_json",
@@ -1433,14 +1433,14 @@ dependencies = [
 
 [[package]]
 name = "iris_ffi"
-version = "1.1.0-rc6"
+version = "1.1.0-rc7"
 dependencies = [
  "iris",
 ]
 
 [[package]]
 name = "iris_net_tls"
-version = "1.1.0-rc6"
+version = "1.1.0-rc7"
 dependencies = [
  "rustls",
  "rustls-pki-types",

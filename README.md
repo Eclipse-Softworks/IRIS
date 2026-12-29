@@ -35,7 +35,7 @@ def main() -> i64 {
 }
 ```
 
-**Version 1.1.0-rc6 is a release candidate.** The language and its library are
+**Version 1.1.0-rc7 is a release candidate.** The language and its library are
 [frozen](docs/STABILITY.md#final-stabilization) until 1.1: what is left is correctness, speed
 and installation. The packages are not signed yet, so Windows and macOS ask before the first
 start.
@@ -48,17 +48,17 @@ administrator rights and no other tools.
 **Linux and macOS**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/v1.1.0-rc6/installer/install.sh | bash -s -- --version v1.1.0-rc6
+curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/v1.1.0-rc7/installer/install.sh | bash -s -- --version v1.1.0-rc7
 ```
 
 **Windows**, in PowerShell
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/v1.1.0-rc6/installer/install.ps1))) -Version v1.1.0-rc6
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/v1.1.0-rc7/installer/install.ps1))) -Version v1.1.0-rc7
 ```
 
 There are also `.deb`, `.rpm`, `.pkg`, `.dmg` and `.exe` installers on the
-[release page](https://github.com/Eclipse-Softworks/IRIS/releases/tag/v1.1.0-rc6). Without a
+[release page](https://github.com/Eclipse-Softworks/IRIS/releases/tag/v1.1.0-rc7). Without a
 version the scripts, Homebrew and Scoop give the latest finished release, which is older.
 
 Then:

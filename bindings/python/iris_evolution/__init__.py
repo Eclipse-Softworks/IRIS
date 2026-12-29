@@ -12,4 +12,4 @@ __all__ = [
     "EvolutionarySearch",
 ]
 
-__version__ = "1.1.0rc6"
+__version__ = "1.1.0rc7"
