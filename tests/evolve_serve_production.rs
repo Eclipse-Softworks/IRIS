@@ -310,8 +310,17 @@ fn mtls_keepalive_hot_swap_signed_control_plane_and_replay_protection() {
     assert_eq!(st, 401);
 
     let now = unix_now_secs();
-    let bad_hdrs =
-        sign_control_request_ed25519(&wrong_key, "ops-1", "POST", "/upgrade", &v2, now, "n-bad");
+    let fresh_nonce = || format!("n-{:032x}", rand::random::<u128>());
+    let good_nonce = fresh_nonce();
+    let bad_hdrs = sign_control_request_ed25519(
+        &wrong_key,
+        "ops-1",
+        "POST",
+        "/upgrade",
+        &v2,
+        now,
+        &fresh_nonce(),
+    );
     let (st, _, _, _) = admin_conn.request("POST", "/upgrade", "text/plain", &bad_hdrs, &v2);
     assert_eq!(st, 403);
 
@@ -322,7 +331,7 @@ fn mtls_keepalive_hot_swap_signed_control_plane_and_replay_protection() {
         "/upgrade",
         &v2,
         now,
-        "n-good-1",
+        &good_nonce,
     );
     let (st, gen, _, up_body) =
         admin_conn.request("POST", "/upgrade", "text/plain", &good_hdrs, &v2);
@@ -379,7 +388,7 @@ fn mtls_keepalive_hot_swap_signed_control_plane_and_replay_protection() {
         "/shutdown",
         b"",
         unix_now_secs(),
-        "n-shut",
+        &fresh_nonce(),
     );
     let (st, _, _, _) =
         admin_conn.request("POST", "/shutdown", "application/json", &shut_hdrs, b"");
@@ -394,7 +403,7 @@ fn mtls_keepalive_hot_swap_signed_control_plane_and_replay_protection() {
         r.event.kind == EvolutionEventKind::Observation
             && r.event.evidence.get("principal").map(String::as_str)
                 == Some(&format!("mtls:{}+ed25519:ops-1", pki.client_cert_sha256))
-            && r.event.evidence.get("nonce").map(String::as_str) == Some("n-good-1")
+            && r.event.evidence.get("nonce").map(String::as_str) == Some(good_nonce.as_str())
     }));
     let _ = std::fs::remove_dir_all(dir);
 }
