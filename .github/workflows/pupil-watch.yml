@@ -2,9 +2,9 @@ name: Pupil watch
 
 on:
   # Runs the workflow and the script of the default branch, also for a fork.
-  # It must never check out or run anything of the pull request.
-  pull_request_target:
-    types: [opened, reopened]
+  # It must never check out or run anything of the pull request. A pull request
+  # is sorted when its CI ends: GitHub blocks `pull_request_target` in a public
+  # repository unless an Actions policy allows it.
   issues:
     types: [opened]
   workflow_run:
@@ -15,12 +15,33 @@ permissions: {}
 
 jobs:
   sort:
-    name: Labels and a welcome
-    if: github.event_name != 'workflow_run' && github.event.sender.type == 'User'
+    name: Labels of an issue
+    if: github.event_name == 'issues' && github.event.sender.type == 'User'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Sort one issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/pupil_watch.py
+
+  result:
+    name: Result of a workflow, labels and a welcome
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success' || github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+      checks: read
       issues: write
       pull-requests: write
     steps:
@@ -29,28 +50,7 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           sparse-checkout: .github/scripts
-      - name: Sort one pull request or issue
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/pupil_watch.py
-
-  result:
-    name: Result of a workflow
-    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success' || github.event.workflow_run.event == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: write
-      checks: read
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-          sparse-checkout: .github/scripts
-      - name: Ask again for lost machines, and tell the pull request
+      - name: Ask again for lost machines, sort and tell the pull request
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/pupil_watch.py
