@@ -18,6 +18,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
+use iris::evolution::tls::{crypto_provider, ensure_crypto_provider};
+
 fn iris_bin() -> &'static str {
     env!("CARGO_BIN_EXE_iris")
 }
@@ -126,13 +128,15 @@ fn respond(method: &str, path: &str, body: &str) -> String {
 
 /// Serves HTTPS on a random local port until the test process ends.
 fn start_server(cert_pem: &str, key_pem: &str) -> u16 {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    ensure_crypto_provider();
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .map(Result::unwrap)
         .collect();
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
     let config = Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .unwrap(),

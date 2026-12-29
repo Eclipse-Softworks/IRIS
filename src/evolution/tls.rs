@@ -7,18 +7,33 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use sha2::{Digest, Sha256};
 
-static RING_PROVIDER_INIT: OnceLock<()> = OnceLock::new();
+/// The `ring` crypto provider of `rustls`, made once per process and given to
+/// every TLS configuration. rustls 0.23.48 deprecated it because `ring` has no
+/// post-quantum key exchange; IRIS keeps `ring`, which builds without a C
+/// toolchain, until it moves to `aws-lc-rs`. This is the one place that names it.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            Arc::new(provider)
+        })
+        .clone()
+}
 
-/// Install the `ring` crypto provider for `rustls` once per process.
+/// Also make it the process default, for code that asks rustls for one.
 pub fn ensure_crypto_provider() {
-    RING_PROVIDER_INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let _ = CryptoProvider::install_default((*crypto_provider()).clone());
     });
 }
 
@@ -29,6 +44,13 @@ pub struct TlsServerConfig {
     pub key_pem: PathBuf,
     pub client_ca_pem: Option<PathBuf>,
     pub require_client_cert: bool,
+}
+
+/// A server configuration with the provider and rustls's default versions.
+fn server_builder() -> Result<rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier>, String> {
+    ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol versions: {e}"))
 }
 
 impl TlsServerConfig {
@@ -50,7 +72,8 @@ impl TlsServerConfig {
                     )
                 })?;
             }
-            let verifier_builder = WebPkiClientVerifier::builder(Arc::new(roots));
+            let verifier_builder =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crypto_provider());
             let verifier = if self.require_client_cert {
                 verifier_builder
                     .build()
@@ -61,13 +84,13 @@ impl TlsServerConfig {
                     .build()
                     .map_err(|e| format!("failed to build optional mTLS client verifier: {e}"))?
             };
-            ServerConfig::builder().with_client_cert_verifier(verifier)
+            server_builder()?.with_client_cert_verifier(verifier)
         } else if self.require_client_cert {
             return Err(
                 "require_client_cert is enabled, but no --tls-client-ca was provided".to_owned(),
             );
         } else {
-            ServerConfig::builder().with_no_client_auth()
+            server_builder()?.with_no_client_auth()
         };
 
         let mut cfg = builder

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iris::evolution::daemon::DaemonTlsConfig;
-use iris::evolution::tls::ensure_crypto_provider;
+use iris::evolution::tls::{crypto_provider, ensure_crypto_provider};
 use iris::evolution::{run_service_daemon, DaemonConfig};
 use rcgen::{BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa};
 use rustls::pki_types::pem::PemObject;
@@ -217,7 +217,9 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
         .collect();
     let up_key = PrivateKeyDer::from_pem_slice(srv_key.as_bytes()).unwrap();
     let up_tls_cfg = Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(up_certs, up_key)
             .unwrap(),
@@ -323,7 +325,9 @@ fn service_daemon_mtls_keepalive_https_upstream_and_cache_ttl() {
             .collect();
     let cli_key = PrivateKeyDer::from_pem_slice(cli_key.as_bytes()).unwrap();
     let client_cfg = Arc::new(
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_client_auth_cert(cli_certs, cli_key)
             .unwrap(),

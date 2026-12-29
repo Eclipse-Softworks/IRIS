@@ -7458,10 +7458,20 @@ mod tls_store {
     use std::sync::{Arc, Mutex, OnceLock};
 
     fn ensure_crypto() {
-        static INIT: OnceLock<()> = OnceLock::new();
-        INIT.get_or_init(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
+        crate::evolution::tls::ensure_crypto_provider();
+    }
+
+    /// Configurations with the one provider and rustls's default versions.
+    fn server_builder() -> Option<rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier>> {
+        ServerConfig::builder_with_provider(crate::evolution::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .ok()
+    }
+
+    fn client_builder() -> Option<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>> {
+        ClientConfig::builder_with_provider(crate::evolution::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .ok()
     }
 
     struct ListenerEntry {
@@ -7550,10 +7560,10 @@ mod tls_store {
             return -1;
         };
         let cfg = if client_ca_pem.trim().is_empty() {
-            let Ok(c) = ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-            else {
+            let Some(b) = server_builder() else {
+                return -1;
+            };
+            let Ok(c) = b.with_no_client_auth().with_single_cert(certs, key) else {
                 return -1;
             };
             c
@@ -7567,10 +7577,16 @@ mod tls_store {
                     return -1;
                 }
             }
-            let Ok(verifier) = WebPkiClientVerifier::builder(Arc::new(roots)).build() else {
+            let provider = crate::evolution::tls::crypto_provider();
+            let Ok(verifier) =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build()
+            else {
                 return -1;
             };
-            let Ok(c) = ServerConfig::builder()
+            let Some(b) = server_builder() else {
+                return -1;
+            };
+            let Ok(c) = b
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(certs, key)
             else {
@@ -7662,7 +7678,10 @@ mod tls_store {
                 return -1;
             }
         }
-        let builder = ClientConfig::builder().with_root_certificates(roots);
+        let Some(builder) = client_builder() else {
+            return -1;
+        };
+        let builder = builder.with_root_certificates(roots);
         let cfg = if !client_cert_pem.trim().is_empty() && !client_key_pem.trim().is_empty() {
             let (Ok(certs), Ok(key)) = (parse_certs(client_cert_pem), parse_key(client_key_pem))
             else {

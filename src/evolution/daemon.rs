@@ -685,7 +685,9 @@ fn build_upstream_client_config(ca_pem: Option<&PathBuf>) -> Result<Arc<ClientCo
         }
     }
     Ok(Arc::new(
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(super::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("TLS protocol versions: {e}"))?
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ))
