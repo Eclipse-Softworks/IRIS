@@ -6,7 +6,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 
 ---
 
-## [Unreleased]
+## [1.1.0-rc7] — 2026-12-29
+
+A release candidate with one correction. The language and its library are still [frozen](STABILITY.md#final-stabilization).
 
 ### Correctness fixes that change accepted programs
 
