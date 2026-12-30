@@ -93,6 +93,14 @@ The maintainer ordered these additions to the library and the evolution commands
 
 Nothing that was there changed its name or signature.
 
+### Sixth exception (2026-12-30)
+
+The maintainer decided to complete the type `unit`: `()` is its value and a pattern, so that
+a function can give `ok(())` for `result<unit, E>`. The type existed, but its value could not be
+written. `()` was a syntax error before, so no accepted program changes. The warning W0007, for a
+`result` that nobody looks at, was added to the inventory with it, and so was E0133, for a `main`
+that cannot start a program: an `async` one never ran, and parameters had random values.
+
 Run the focused checks from the repository root.
 
 ```sh

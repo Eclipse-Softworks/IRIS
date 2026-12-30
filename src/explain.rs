@@ -319,6 +319,14 @@ const ENTRIES: &[Entry] = &[
         right: "val x = tape(2.0)\nval y = x * 3.0\nbackward(y)",
         fix: "Compute the loss directly from the `tape(..)` numbers, and put values into a list or a record only after `backward`.",
     },
+    Entry {
+        code: "E0133",
+        title: "Not a Start for a Program",
+        what: "The program starts by calling `main` without arguments, and ends when it returns. An `async` one would only give a task that nobody waits for, and parameters would have no values.",
+        wrong: "async def main() -> i64 { 0 }",
+        right: "async def run() -> i64 { 0 }\n\ndef main() -> i64 { await run() }",
+        fix: "Wait for the `async` work in `main`. For what stands on the command line, call `args()`.",
+    },
     // ── type checking (passes) ─────────────────────────────────────────
     Entry {
         code: "E0200",
@@ -355,10 +363,10 @@ const ENTRIES: &[Entry] = &[
     Entry {
         code: "E0204",
         title: "Shape Mismatch",
-        what: "Tensor dimensions in an operation are incompatible.",
-        wrong: "matmul(a /* [2,3] */, b /* [2,3] */)",
-        right: "matmul(a /* [2,3] */, transpose(b) /* [3,2] */)",
-        fix: "Check the shapes; inner dimensions of a matmul must match.",
+        what: "The sizes of the tensors in an operation do not fit. In `einsum`, an index stands for one size, so every tensor that has the index needs that size there.",
+        wrong: "def f(a: tensor<f32, [2, 3]>, b: tensor<f32, [4, 5]>) -> tensor<f32, [2, 5]> {\n    einsum(\"ij,jk->ik\", a, b)   // j is 3 and 4\n}",
+        right: "def f(a: tensor<f32, [2, 3]>, b: tensor<f32, [3, 5]>) -> tensor<f32, [2, 5]> {\n    einsum(\"ij,jk->ik\", a, b)\n}",
+        fix: "Check the shapes. For the product of two matrices, the first has as many columns as the second has rows.",
     },
     Entry {
         code: "E0205",
@@ -659,6 +667,14 @@ big + 1",
         wrong: "bring \"circle.iris\"\nbring \"square.iris\"   // both have an `area`\n\nval a = area(3)        // circle's",
         right: "val a = square.area(3)",
         fix: "Write the file's name before the item: `circle.area` or `square.area`.",
+    },
+    Entry {
+        code: "W0007",
+        title: "Result Not Looked At",
+        what: "A warning, not an error: the program is built. A function that can fail is called, and nothing is done with the `result` it gives. If it is an `err`, the program goes on as if all were well.",
+        wrong: "def save() -> result<unit, str> { err(\"disk full\") }\n\ndef main() -> i64 {\n    save()          // nobody hears of the full disk\n    0\n}",
+        right: "def save() -> result<unit, str> { err(\"disk full\") }\n\ndef main() -> i64 {\n    when save() {\n        ok(()) => 0,\n        err(why) => { eprintln(why); 1 }\n    }\n}",
+        fix: "Add `?` in a function that returns a `result` itself, look at it with `when`, or stop the program with `unwrap`. If a failure does not matter, say so: `val _ = save()`.",
     },
     // ── host ───────────────────────────────────────────────────────────
     Entry {

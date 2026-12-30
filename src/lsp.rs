@@ -8,10 +8,12 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::diagnostics::byte_to_line_col;
-use crate::EmitKind;
+use crate::lower::typeck::Findings;
 
+mod checking;
 mod library;
 mod local_names;
+mod workspace;
 
 use local_names::{BoundBy, LocalName};
 
@@ -87,7 +89,14 @@ pub struct FoldingRange {
     pub kind: Option<&'static str>,
 }
 
-type SharedTypes = std::sync::Arc<crate::lower::typeck::LocalTypes>;
+type SharedFindings = std::sync::Arc<Findings>;
+
+/// What a check found out about the types of a text.
+struct Known {
+    source: String,
+    hash: u64,
+    types: SharedFindings,
+}
 
 /// Persistent LSP server state: one entry per open document.
 pub struct LspState {
@@ -98,9 +107,10 @@ pub struct LspState {
     /// Per-URI cached diagnostics keyed by source text hash.
     cached_diagnostics: std::cell::RefCell<HashMap<String, (u64, Vec<LspDiagnostic>)>>,
     /// The checked types of a document's local names, keyed the same way.
-    cached_types: std::cell::RefCell<HashMap<String, (u64, SharedTypes)>>,
+    cached_types: std::cell::RefCell<HashMap<String, Known>>,
     format_options: crate::formatter::FormatOptions,
     max_diagnostics: usize,
+    workspace: workspace::Workspace,
 }
 
 impl Default for LspState {
@@ -112,6 +122,7 @@ impl Default for LspState {
             cached_types: std::cell::RefCell::new(HashMap::new()),
             format_options: crate::formatter::FormatOptions::default(),
             max_diagnostics: 100,
+            workspace: workspace::Workspace::default(),
         }
     }
 }
@@ -679,13 +690,15 @@ fn resolve_dot_access_completions(
     target: &str,
     ty: Option<&str>,
     ast: Option<&crate::parser::ast::AstModule>,
+    brought: &[crate::parser::ast::AstModule],
     items: &mut Vec<CompletionItem>,
 ) {
     let Some(ast) = ast else { return };
+    let files = || std::iter::once(ast).chain(brought);
 
     if let Some(ty_name) = ty.map(record_name) {
-        // Look up struct fields
-        for s in &ast.structs {
+        // A value: its fields, and what can be called on it.
+        for s in files().flat_map(|f| &f.structs) {
             if s.name.name == ty_name {
                 for field in &s.fields {
                     items.push(CompletionItem {
@@ -696,12 +709,16 @@ fn resolve_dot_access_completions(
                         sort_text: Some(format!("0_{}", field.name.name)),
                     });
                 }
-                return;
             }
         }
-        // Look up enum variants
-        for e in &ast.enums {
-            if e.name.name == ty_name {
+        methods_of(ty_name, true, &files, items);
+        if !items.is_empty() {
+            return;
+        }
+    } else {
+        // The name of a type: the variants of a choice, and what makes a value of it.
+        for e in files().flat_map(|f| &f.enums) {
+            if e.name.name == target {
                 for variant in &e.variants {
                     let detail = if variant.fields.is_empty() {
                         format!("variant of {}", e.name.name)
@@ -717,8 +734,11 @@ fn resolve_dot_access_completions(
                         sort_text: Some(format!("0_{}", variant.name.name)),
                     });
                 }
-                return;
             }
+        }
+        methods_of(target, false, &files, items);
+        if !items.is_empty() {
+            return;
         }
     }
 
@@ -747,6 +767,46 @@ fn resolve_dot_access_completions(
             }
             if !items.is_empty() {
                 return;
+            }
+        }
+    }
+}
+
+/// The functions in the `impl`s for `ty`: those with a `self`, called on a value, or those without
+/// one, called on the type. What a trait has a body for belongs to all that implement it.
+fn methods_of<'a, I: Iterator<Item = &'a crate::parser::ast::AstModule>>(
+    ty: &str,
+    with_self: bool,
+    files: &dyn Fn() -> I,
+    items: &mut Vec<CompletionItem>,
+) {
+    let mut offered: std::collections::HashSet<String> = Default::default();
+    let mut add = |name: &str, signature: String, first: Option<&str>| {
+        if (first == Some("self")) == with_self && offered.insert(name.to_owned()) {
+            items.push(CompletionItem {
+                label: name.to_owned(),
+                kind: 2,
+                detail: Some(signature),
+                filter_text: None,
+                sort_text: Some(format!("1_{name}")),
+            });
+        }
+    };
+    for i in files().flat_map(|f| &f.impls).filter(|i| i.type_name == ty) {
+        for m in &i.methods {
+            let first = m.params.first().map(|p| p.name.name.as_str());
+            add(&m.name.name, function_signature(m), first);
+        }
+        let of_trait = files().flat_map(|f| &f.traits);
+        for t in of_trait.filter(|t| t.name.name == i.trait_name) {
+            for m in t.methods.iter().filter(|m| m.body.is_some()) {
+                let first = m.params.first().map(|p| p.name.name.as_str());
+                let given = ast_type_str(&m.return_ty);
+                add(
+                    &m.name.name,
+                    format!("{}.{}() -> {given}", t.name.name, m.name.name),
+                    first,
+                );
             }
         }
     }
@@ -907,17 +967,23 @@ impl LspState {
         Self::default()
     }
 
+    /// Takes over the text of a document without checking it.
+    fn set_text(&mut self, uri: &str, text: &str) {
+        self.documents.insert(uri.to_owned(), text.to_owned());
+        let mut query = self.query.borrow_mut();
+        let id = query.set_source(uri, text);
+        let _ = query.parse(id);
+    }
+
     /// Called when the editor opens a document. Returns initial diagnostics.
     pub fn open_document(&mut self, uri: &str, text: &str) -> Vec<LspDiagnostic> {
-        self.documents.insert(uri.to_owned(), text.to_owned());
-        self.query.borrow_mut().set_source(uri, text);
+        self.set_text(uri, text);
         self.diagnose(uri)
     }
 
     /// Called when the editor changes a document. Returns updated diagnostics.
     pub fn update_document(&mut self, uri: &str, text: &str) -> Vec<LspDiagnostic> {
-        self.documents.insert(uri.to_owned(), text.to_owned());
-        self.query.borrow_mut().set_source(uri, text);
+        self.set_text(uri, text);
         self.diagnose(uri)
     }
 
@@ -928,19 +994,15 @@ impl LspState {
         self.cached_types.borrow_mut().remove(uri);
     }
 
-    /// The types that the checker gives the local names of the document.
-    fn local_types(&self, uri: &str, source: &str) -> SharedTypes {
-        let hash = Self::fnv1a_64(source.as_bytes());
-        if let Some((cached, types)) = self.cached_types.borrow().get(uri) {
-            if *cached == hash {
-                return types.clone();
-            }
+    /// What the checker found out about the document. While a check of the newest text runs, it is
+    /// what is left of the one before, so that no question has to wait.
+    fn findings(&self, uri: &str, source: &str) -> SharedFindings {
+        let all = self.cached_types.borrow();
+        match all.get(uri) {
+            Some(known) if known.hash == Self::fnv1a_64(source.as_bytes()) => known.types.clone(),
+            Some(known) => checking::moved(&known.types, &known.source, source).into(),
+            None => SharedFindings::default(),
         }
-        let path = uri_to_file_path(uri);
-        let types = SharedTypes::new(crate::local_types(source, path.as_deref()));
-        let entry = (hash, types.clone());
-        self.cached_types.borrow_mut().insert(uri.to_owned(), entry);
-        types
     }
 
     /// The local names of the document, which is `ast`.
@@ -950,7 +1012,7 @@ impl LspState {
         source: &str,
         ast: &crate::parser::ast::AstModule,
     ) -> Vec<LocalName> {
-        local_names::local_names(ast, source, &self.local_types(uri, source))
+        local_names::local_names(ast, source, &self.findings(uri, source).locals)
     }
 
     /// Returns incremental query-engine statistics for diagnostics and parsing.
@@ -1306,7 +1368,16 @@ impl LspState {
             CompletionContext::DotAccess { ref target } => {
                 let local = local_names::resolve(&names, target, byte);
                 let ty = local.and_then(|n| n.ty.as_deref());
-                resolve_dot_access_completions(target, ty, Some(&ast), &mut items);
+                let dir = uri_to_fs_path(uri).map(std::path::PathBuf::from);
+                let dir = dir.as_deref().and_then(Path::parent);
+                let brought: Vec<_> = (ast.brings.iter())
+                    .filter_map(|bring| match &bring.path {
+                        crate::parser::ast::BringPath::File(file) => self.brought_file(dir, file),
+                        crate::parser::ast::BringPath::Stdlib(_) => None,
+                    })
+                    .map(|(_, text)| crate::compile_with_recovery(&text).0)
+                    .collect();
+                resolve_dot_access_completions(target, ty, Some(&ast), &brought, &mut items);
             }
             CompletionContext::Bring => {
                 collect_bring_completions(&mut items);
@@ -1430,9 +1501,58 @@ impl LspState {
         let path = dir?.join(rel);
         let full = path.canonicalize().ok()?;
         let uri = fs_path_to_uri(full.to_str()?);
-        let open = self.documents.get(&uri).cloned();
+        // The editor writes the same place in its own way: `file:///c%3A/..`.
+        let same = |a: &str| percent_decode(a).to_lowercase();
+        let open = self.documents.iter().find(|(u, _)| same(u) == same(&uri));
+        let (uri, open) = match open {
+            Some((theirs, text)) => (theirs.clone(), Some(text.clone())),
+            None => (uri, None),
+        };
         let text = open.or_else(|| std::fs::read_to_string(&path).ok())?;
         Some((uri, text))
+    }
+
+    /// The folders that the editor has open.
+    fn open_folders(&mut self, initialize: &serde_json::Value) {
+        let folders = initialize["workspaceFolders"].as_array().cloned();
+        let of_folders = folders.unwrap_or_default();
+        let mut uris: Vec<&str> = of_folders
+            .iter()
+            .filter_map(|f| f["uri"].as_str())
+            .collect();
+        if uris.is_empty() {
+            uris.extend(initialize["rootUri"].as_str());
+        }
+        let paths = uris.into_iter().filter_map(uri_to_fs_path);
+        self.workspace.roots = paths.map(std::path::PathBuf::from).collect();
+    }
+
+    /// The names in all files of the opened folders that fit `wanted`.
+    fn workspace_symbols(&mut self, wanted: &str) -> Vec<serde_json::Value> {
+        let found = self.workspace.search(wanted, &self.documents);
+        let shown = found.iter().map(|(uri, item)| {
+            serde_json::json!({
+                "name": item.name,
+                "kind": item.kind,
+                "containerName": item.within,
+                "location": location(uri, item.from, item.to),
+            })
+        });
+        shown.collect()
+    }
+
+    /// What implements the trait, or the method of one, at the given position.
+    fn implementations(&mut self, uri: &str, line: u32, character: u32) -> Vec<serde_json::Value> {
+        let Some(source) = self.documents.get(uri) else {
+            return Vec::new();
+        };
+        let byte = line_col_to_byte(source, line, character);
+        let Some(name) = ident_at_byte(source, byte).map(str::to_owned) else {
+            return Vec::new();
+        };
+        let found = self.workspace.implementations(&name, &self.documents);
+        let shown = found.iter().map(|(uri, i)| location(uri, i.from, i.to));
+        shown.collect()
     }
 
     /// Returns the definition location for the identifier at the given position.
@@ -1647,7 +1767,7 @@ impl LspState {
         let mut actions = Vec::new();
 
         // Run diagnostics to find actionable errors/warnings.
-        let diags = self.diagnose(uri);
+        let diags = self.known_diagnostics(uri);
 
         // The compiler's own fixes, for diagnostics on the requested lines.
         for diag in &diags {
@@ -1974,229 +2094,57 @@ impl LspState {
     // Private
     // ------------------------------------------------------------------
 
-    fn diagnose(&self, uri: &str) -> Vec<LspDiagnostic> {
-        let Some(source) = self.documents.get(uri) else {
-            return Vec::new();
-        };
-        let src_hash = Self::fnv1a_64(source.as_bytes());
-        if let Some((cached_hash, cached)) = self.cached_diagnostics.borrow().get(uri) {
-            if *cached_hash == src_hash {
-                return cached.clone();
-            }
+    /// What there is to check for the document.
+    fn job(&self, uri: &str) -> Option<checking::Job> {
+        let source = self.documents.get(uri)?;
+        Some(checking::Job {
+            uri: uri.to_owned(),
+            hash: Self::fnv1a_64(source.as_bytes()),
+            source: source.clone(),
+            path: uri_to_file_path(uri),
+            max_diagnostics: self.max_diagnostics,
+        })
+    }
+
+    /// Keeps what a check found. Returns the diagnostics, unless the document has changed since.
+    fn accept(&self, checked: checking::Checked) -> Option<Vec<LspDiagnostic>> {
+        let now = self.documents.get(&checked.uri)?;
+        if let Some(types) = checked.findings {
+            let known = Known {
+                source: checked.source,
+                hash: checked.hash,
+                types,
+            };
+            let mut all = self.cached_types.borrow_mut();
+            all.insert(checked.uri.clone(), known);
         }
-        let module_name = uri_to_module_name(uri);
-        let mut diags = Vec::new();
-
-        // Every diagnostic the compiler reports: all parse errors, an error
-        // per function that fails to lower, each with its full span, notes,
-        // related locations and fixes. (This used to show one compile error,
-        // one character wide, after a separate recovery parse.)
-        let compile_result = if let Some(path) = uri_to_file_path(uri) {
-            let mut qe = self.query.borrow_mut();
-            let sid = qe.set_source(uri, source.as_str());
-            let _ = qe.parse(sid);
-            drop(qe);
-            crate::compile_file_text(source, &path, EmitKind::Ir)
-        } else {
-            let mut qe = self.query.borrow_mut();
-            let sid = qe.set_source(uri, source.as_str());
-            qe.compile(sid, &module_name, EmitKind::Ir)
-        };
-        if let Err(e) = compile_result {
-            let main = uri_to_file_path(uri).map(|p| p.display().to_string());
-            for d in crate::diagnostics::error_to_diagnostics(&e) {
-                match main
-                    .as_deref()
-                    .and_then(|m| crate::diagnostics::localize(&d, m))
-                {
-                    Some((path, text, local)) => {
-                        diags.push(brought_file_diagnostic(source, &path, &text, &local))
-                    }
-                    None => diags.push(lsp_diagnostic_from(source, &d)),
-                }
-            }
+        if Self::fnv1a_64(now.as_bytes()) != checked.hash {
+            return None;
         }
-
-        // Collect dead-variable warnings directly from the single-file AST.
-        // This works even when bring resolution fails (warnings are per-file).
-        if let Some(ast) = parse_source(source) {
-            for w in crate::pass::find_source_warnings(&ast) {
-                let (line, character, end_line, end_character) = if let Some(sp) = w.span {
-                    let (l, c) = byte_to_line_col(source, sp.start.0);
-                    let (el, ec) = byte_to_line_col(source, sp.end.0);
-                    (
-                        l.saturating_sub(1),
-                        c.saturating_sub(1),
-                        el.saturating_sub(1),
-                        ec.saturating_sub(1).max(c),
-                    )
-                } else {
-                    (0u32, 0u32, 0u32, 1u32)
-                };
-                let (severity, code) = source_warning_metadata(&w.message);
-                diags.push(LspDiagnostic {
-                    line,
-                    character,
-                    end_line,
-                    end_character,
-                    message: w.message,
-                    severity,
-                    code: Some(code.to_owned()),
-                    fixes: Vec::new(),
-                    related: Vec::new(),
-                });
-            }
-
-            for warning in crate::pass::binding_checker::copied_writes(&ast) {
-                diags.push(lsp_diagnostic_from(source, &warning));
-            }
-
-            // ── Best-practice diagnostics ──
-
-            // BP001: Long function body (> 50 lines) — information hint
-            for func in &ast.functions {
-                let func_start = byte_to_line_col(source, func.span.start.0).0;
-                let func_end = byte_to_line_col(source, func.span.end.0).0;
-                let func_lines = func_end.saturating_sub(func_start);
-                if func_lines > 50 {
-                    let (line, character) = byte_to_lsp_pos(source, func.name.span.start.0);
-                    diags.push(LspDiagnostic {
-                        line,
-                        character,
-                        end_line: line,
-                        end_character: character + func.name.name.len() as u32,
-                        message: format!(
-                            "Function '{}' is {} lines long. Consider splitting into smaller functions.",
-                            func.name.name, func_lines
-                        ),
-                        severity: 4, // Hint
-                        code: Some("BP001".to_owned()),
-                        fixes: Vec::new(),
-                        related: Vec::new(),
-                    });
-                }
-            }
-
-            // BP002: Missing doc comment on pub functions — hint
-            let source_lines: Vec<&str> = source.lines().collect();
-            for func in &ast.functions {
-                if func.is_pub {
-                    let (func_line, _) = byte_to_lsp_pos(source, func.span.start.0);
-                    let has_doc = if func_line > 0 {
-                        let prev_line = source_lines.get((func_line - 1) as usize).unwrap_or(&"");
-                        prev_line.trim().starts_with("//")
-                    } else {
-                        false
-                    };
-                    if !has_doc {
-                        diags.push(LspDiagnostic {
-                            line: func_line,
-                            character: 0,
-                            end_line: func_line,
-                            end_character: 3,
-                            message: format!(
-                                "Public function '{}' is missing a doc comment. Add a // comment above.",
-                                func.name.name
-                            ),
-                            severity: 4, // Hint
-                            code: Some("BP002".to_owned()),
-                            fixes: Vec::new(),
-                            related: Vec::new(),
-                        });
-                    }
-                }
-            }
-
-            // BP003: Function with many parameters (> 5) — hint
-            for func in &ast.functions {
-                if func.params.len() > 5 {
-                    let (line, character) = byte_to_lsp_pos(source, func.name.span.start.0);
-                    diags.push(LspDiagnostic {
-                        line,
-                        character,
-                        end_line: line,
-                        end_character: character + func.name.name.len() as u32,
-                        message: format!(
-                            "Function '{}' has {} parameters. Consider using a record type.",
-                            func.name.name,
-                            func.params.len()
-                        ),
-                        severity: 4,
-                        code: Some("BP003".to_owned()),
-                        fixes: Vec::new(),
-                        related: Vec::new(),
-                    });
-                }
-            }
-
-            // BP004: Non-snake_case function/variable naming convention — hint
-            for func in &ast.functions {
-                if !is_snake_case(&func.name.name) && func.name.name != "main" {
-                    let (line, character) = byte_to_lsp_pos(source, func.name.span.start.0);
-                    diags.push(LspDiagnostic {
-                        line,
-                        character,
-                        end_line: line,
-                        end_character: character + func.name.name.len() as u32,
-                        message: format!(
-                            "Function '{}' should use snake_case naming convention.",
-                            func.name.name
-                        ),
-                        severity: 4,
-                        code: Some("BP004".to_owned()),
-                        fixes: Vec::new(),
-                        related: Vec::new(),
-                    });
-                }
-            }
-
-            // BP005: Empty function body — warning
-            for func in &ast.functions {
-                if func.body.stmts.is_empty() && func.body.tail.is_none() {
-                    let (line, character) = byte_to_lsp_pos(source, func.name.span.start.0);
-                    diags.push(LspDiagnostic {
-                        line,
-                        character,
-                        end_line: line,
-                        end_character: character + func.name.name.len() as u32,
-                        message: format!(
-                            "Function '{}' has an empty body. Add implementation or use `panic(\"todo\")`.",
-                            func.name.name
-                        ),
-                        severity: 2,
-                        code: Some("BP005".to_owned()),
-                        fixes: Vec::new(),
-                        related: Vec::new(),
-                    });
-                }
-            }
-
-            // BP006: Redundant trailing semicolons on last statement in block — hint
-            // Detect lines ending with `;;`
-            for (i, line_str) in source_lines.iter().enumerate() {
-                let trimmed = line_str.trim();
-                if trimmed.ends_with(";;") {
-                    let col = line_str.len().saturating_sub(1) as u32;
-                    diags.push(LspDiagnostic {
-                        line: i as u32,
-                        character: col,
-                        end_line: i as u32,
-                        end_character: col + 1,
-                        message: "Redundant double semicolon.".to_owned(),
-                        severity: 4,
-                        code: Some("BP006".to_owned()),
-                        fixes: Vec::new(),
-                        related: Vec::new(),
-                    });
-                }
-            }
-        }
-
-        diags.truncate(self.max_diagnostics);
+        let entry = (checked.hash, checked.diagnostics.clone());
         self.cached_diagnostics
             .borrow_mut()
-            .insert(uri.to_owned(), (src_hash, diags.clone()));
-        diags
+            .insert(checked.uri, entry);
+        Some(checked.diagnostics)
+    }
+
+    /// The diagnostics of the document as it is now, if it has been checked.
+    fn known_diagnostics(&self, uri: &str) -> Vec<LspDiagnostic> {
+        let now = (self.documents.get(uri)).map(|text| Self::fnv1a_64(text.as_bytes()));
+        match self.cached_diagnostics.borrow().get(uri) {
+            Some((hash, diags)) if Some(*hash) == now => diags.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Checks the document now.
+    fn diagnose(&self, uri: &str) -> Vec<LspDiagnostic> {
+        let known = self.known_diagnostics(uri);
+        if !known.is_empty() {
+            return known;
+        }
+        let checked = self.job(uri).map(checking::Job::run);
+        checked.and_then(|c| self.accept(c)).unwrap_or_default()
     }
 
     fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -2588,6 +2536,17 @@ mod tests {
     }
 
     #[test]
+    fn a_result_that_nobody_looks_at_is_shown() {
+        let src = "def save() -> result<unit, str> { err(\"full\") }\ndef main() -> i64 {\n    save()\n    val _ = save()\n    0\n}\n";
+        let diags = LspState::new().open_document(URI, src);
+        let lost: Vec<_> = (diags.iter())
+            .filter(|d| d.code.as_deref() == Some("W0007"))
+            .map(|d| (d.line, d.character, d.severity))
+            .collect();
+        assert_eq!(lost, [(2, 4, 2)]);
+    }
+
+    #[test]
     fn source_warnings_classify_dead_unreachable_and_unsafe_code() {
         let src = "def unused_helper(unused_parameter: i64) -> i64 {\n    val nested_dead = if true { val branch_dead = 1; 2 } else { 3 };\n    return 0;\n    print(\"unreachable\");\n}\ndef main() -> i64 {\n    val answer = unsafe { 42 };\n    assert(answer == 42);\n    return 0\n}\n";
         let s = state_with(src);
@@ -2909,6 +2868,19 @@ mod tests {
         assert!(items.iter().any(|i| i.label == "i64"));
         assert!(items.iter().any(|i| i.label == "str"));
         assert!(items.iter().any(|i| i.label == "bool"));
+    }
+
+    #[test]
+    fn a_dot_offers_methods_after_a_value_and_variants_after_a_type() {
+        let src = "trait Named {\n    def title(self) -> str { \"x\" }\n    def id(self) -> i64\n}\nchoice Reading { Distance(f64), Lost }\nrecord Rover { speed: f64 }\nimpl Rover {\n    def new() -> Rover { Rover { speed: 1.0 } }\n    def safe(self: &Rover, r: Reading) -> f64 { self.speed }\n}\nimpl Named for Rover { def id(self) -> i64 { 1 } }\ndef main() -> i64 {\n    val rover = Rover.new()\n    val r = Reading.Lost\n    println(rover.safe(r))\n    0\n}\n";
+        let s = state_with(src);
+        let at = |line: usize, text: &str| {
+            let of_line = src.lines().nth(line).unwrap();
+            s.completions(URI, line, of_line.find(text).unwrap() + text.len())
+        };
+        assert_eq!(at(14, "rover."), ["speed", "safe", "id", "title"]);
+        assert_eq!(at(13, "Reading."), ["Distance", "Lost"]);
+        assert_eq!(at(12, "Rover."), ["new"]);
     }
 
     #[test]
@@ -3256,16 +3228,22 @@ fn uri_to_fs_path(uri: &str) -> Option<String> {
 
 /// Convert a filesystem path to a `file://` URI.
 fn fs_path_to_uri(path: &str) -> String {
+    // What `canonicalize` puts before a Windows path. An editor cannot open an address with it, so
+    // "Go to Definition" in another file led nowhere.
+    let path = match path.strip_prefix(r"\\?\UNC\") {
+        Some(shared) => format!(r"\\{shared}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    };
     #[cfg(windows)]
-    {
-        // Normalise backslashes and produce file:///C:/foo style.
-        let forward = path.replace('\\', "/");
-        format!("file:///{}", forward.trim_start_matches('/'))
+    let path = path.replace('\\', "/");
+    let mut address = String::with_capacity(path.len() + 8);
+    for c in path.trim_start_matches('/').chars() {
+        match c {
+            ' ' | '%' | '#' | '?' => address.push_str(&format!("%{:02X}", c as u32)),
+            c => address.push(c),
+        }
     }
-    #[cfg(not(windows))]
-    {
-        format!("file://{}", path)
-    }
+    format!("file:///{address}")
 }
 
 /// Minimal percent-decoder (handles %XX sequences in URIs).
@@ -4546,21 +4524,23 @@ fn keyword_hover(name: &str) -> Option<String> {
 // LSP protocol server (JSON-RPC over stdin/stdout)
 // ---------------------------------------------------------------------------
 
-/// Runs the LSP server, reading JSON-RPC messages from stdin and writing
-/// responses to stdout. Blocks until the client sends `exit`.
-pub fn run_lsp_server() -> std::io::Result<()> {
+/// What the server waits for.
+enum Event {
+    Message(serde_json::Value),
+    /// The editor has closed its end.
+    Ended(std::io::Result<()>),
+    Checked(Option<Box<checking::Checked>>),
+}
+
+/// Gives every JSON-RPC message on standard input to `take`, until that says to stop or the input
+/// ends.
+fn read_messages(mut take: impl FnMut(serde_json::Value) -> bool) -> std::io::Result<()> {
     use std::io::Read;
 
-    let stdin = std::io::stdin();
     // Locked once rather than per byte: the header parser below reads a byte at
     // a time, so re-locking inside it cost a lock acquisition per character of
     // every header.
-    let mut input = stdin.lock();
-    let stdout = std::io::stdout();
-    let mut state = LspState::new();
-    #[allow(unused_assignments)]
-    let mut request_id: Option<serde_json::Value> = None;
-
+    let mut input = std::io::stdin().lock();
     loop {
         // Read Content-Length header.
         let mut content_length: usize = 0;
@@ -4578,9 +4558,7 @@ pub fn run_lsp_server() -> std::io::Result<()> {
                     // 1, which the client reads as a *crash*; after a few of
                     // those it stops restarting the server and reports that it
                     // failed to start. This is a normal end of session.
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        return Ok(());
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(e) => return Err(e),
                 }
                 if byte[0] == b'\r' {
@@ -4611,15 +4589,86 @@ pub fn run_lsp_server() -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
         }
-        let body_str = String::from_utf8_lossy(&body);
+        if let Ok(msg) = serde_json::from_str(&String::from_utf8_lossy(&body)) {
+            if !take(msg) {
+                return Ok(());
+            }
+        }
+    }
+}
 
-        let msg: serde_json::Value = match serde_json::from_str(&body_str) {
-            Ok(v) => v,
-            Err(_) => continue,
+/// Runs the LSP server, reading JSON-RPC messages from stdin and writing
+/// responses to stdout. Blocks until the client sends `exit`.
+pub fn run_lsp_server() -> std::io::Result<()> {
+    let stdout = std::io::stdout();
+    let mut state = LspState::new();
+    let mut checks = checking::Checks::default();
+    // The messages of the editor and the checks that end come in here, one after another.
+    let (events, inbox) = std::sync::mpsc::channel();
+    let reader = events.clone();
+    std::thread::spawn(move || {
+        let ended = read_messages(|msg| reader.send(Event::Message(msg)).is_ok());
+        let _ = reader.send(Event::Ended(ended));
+    });
+    let mut ended = false;
+    let mut refreshes_hints = false;
+    let mut asked = 0u64;
+    #[allow(unused_assignments)]
+    let mut request_id: Option<serde_json::Value> = None;
+
+    loop {
+        // What the editor asks comes first. A check starts when nothing else is there to do, so
+        // of several letters typed in a row only the last text is checked.
+        let event = match inbox.try_recv() {
+            Ok(event) => event,
+            Err(_) => {
+                let done = events.clone();
+                checks.start(&state, move |checked| {
+                    let _ = done.send(Event::Checked(checked.map(Box::new)));
+                });
+                if ended && checks.idle() {
+                    return Ok(());
+                }
+                match inbox.recv() {
+                    Ok(event) => event,
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+        let msg = match event {
+            Event::Message(msg) => msg,
+            Event::Ended(result) => {
+                result?;
+                ended = true;
+                continue;
+            }
+            Event::Checked(checked) => {
+                checks.ended();
+                let Some(checked) = checked else { continue };
+                let uri = checked.uri.clone();
+                if let Some(diags) = state.accept(*checked) {
+                    let notif = make_diagnostics_notification(&uri, &diags);
+                    write_message(&mut stdout.lock(), &notif)?;
+                    if refreshes_hints {
+                        // The hints show types, which are only known now.
+                        asked += 1;
+                        let refresh = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": format!("iris-{asked}"),
+                            "method": "workspace/inlayHint/refresh",
+                        });
+                        write_message(&mut stdout.lock(), &refresh.to_string())?;
+                    }
+                }
+                continue;
+            }
         };
 
         request_id = msg.get("id").cloned();
-        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        // Without a method it is the answer to something the server asked.
+        let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
+            continue;
+        };
         let params = msg
             .get("params")
             .cloned()
@@ -4628,6 +4677,11 @@ pub fn run_lsp_server() -> std::io::Result<()> {
         match method {
             "initialize" => {
                 library::prepare();
+                state.open_folders(&params);
+                refreshes_hints = params["capabilities"]["workspace"]["inlayHint"]
+                    ["refreshSupport"]
+                    .as_bool()
+                    .unwrap_or(false);
                 let initialization = &params["initializationOptions"];
                 let indent = initialization["formatIndentSize"].as_u64().unwrap_or(4) as usize;
                 let max_line_width =
@@ -4645,6 +4699,8 @@ pub fn run_lsp_server() -> std::io::Result<()> {
                             "hoverProvider": true,
                             "completionProvider": { "triggerCharacters": [".", ":"] },
                             "definitionProvider": true,
+                            "implementationProvider": true,
+                            "workspaceSymbolProvider": true,
                             "documentSymbolProvider": true,
                             "signatureHelpProvider": { "triggerCharacters": ["(", ","] },
                             "documentFormattingProvider": true,
@@ -4703,9 +4759,8 @@ pub fn run_lsp_server() -> std::io::Result<()> {
                     .as_str()
                     .unwrap_or("")
                     .to_owned();
-                let diags = state.open_document(&uri, &text);
-                let notif = make_diagnostics_notification(&uri, &diags);
-                write_message(&mut stdout.lock(), &notif)?;
+                state.set_text(&uri, &text);
+                checks.ask(&uri);
             }
             "textDocument/didChange" => {
                 let uri = params["textDocument"]["uri"]
@@ -4722,14 +4777,14 @@ pub fn run_lsp_server() -> std::io::Result<()> {
                     })
                     .unwrap_or("")
                     .to_owned();
-                let diags = state.update_document(&uri, &text);
-                let notif = make_diagnostics_notification(&uri, &diags);
-                write_message(&mut stdout.lock(), &notif)?;
+                state.set_text(&uri, &text);
+                checks.ask(&uri);
             }
             "textDocument/didSave" => { /* diagnostics already sent on change */ }
             "textDocument/didClose" => {
                 let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
                 state.close_document(uri);
+                checks.forget(uri);
             }
             "textDocument/hover" => {
                 let uri = params["textDocument"]["uri"]
@@ -4831,6 +4886,24 @@ pub fn run_lsp_server() -> std::io::Result<()> {
                 write_message(
                     &mut stdout.lock(),
                     &make_response(request_id.clone(), result),
+                )?;
+            }
+            "textDocument/implementation" => {
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or("");
+                let line = params["position"]["line"].as_u64().unwrap_or(0) as u32;
+                let character = params["position"]["character"].as_u64().unwrap_or(0) as u32;
+                let found = serde_json::json!(state.implementations(uri, line, character));
+                write_message(
+                    &mut stdout.lock(),
+                    &make_response(request_id.clone(), found),
+                )?;
+            }
+            "workspace/symbol" => {
+                let wanted = params["query"].as_str().unwrap_or("");
+                let found = serde_json::json!(state.workspace_symbols(wanted));
+                write_message(
+                    &mut stdout.lock(),
+                    &make_response(request_id.clone(), found),
                 )?;
             }
             "textDocument/documentSymbol" => {
@@ -5571,7 +5644,8 @@ pub fn run_lsp_server() -> std::io::Result<()> {
                     &make_response(request_id.clone(), serde_json::Value::Null),
                 )?;
             }
-            "exit" => break,
+            // What was opened before is still checked, for a script that sends all at once.
+            "exit" => ended = true,
             _ => {
                 if request_id.is_some() {
                     write_message(
@@ -5582,7 +5656,6 @@ pub fn run_lsp_server() -> std::io::Result<()> {
             }
         }
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -5811,6 +5884,16 @@ fn make_diagnostics_notification(uri: &str, diags: &[LspDiagnostic]) -> String {
         "params": { "uri": uri, "diagnostics": json_diags },
     }))
     .unwrap_or_default()
+}
+
+fn location(uri: &str, from: workspace::Place, to: workspace::Place) -> serde_json::Value {
+    serde_json::json!({
+        "uri": uri,
+        "range": {
+            "start": { "line": from.0, "character": from.1 },
+            "end": { "line": to.0, "character": to.1 },
+        }
+    })
 }
 
 fn write_message(writer: &mut impl std::io::Write, body: &str) -> std::io::Result<()> {

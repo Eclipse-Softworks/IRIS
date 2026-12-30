@@ -1,0 +1,12 @@
+// expect: ok
+
+def product(a: tensor<f32, [2, 3]>, b: tensor<f32, [3, 5]>) -> tensor<f32, [2, 5]> {
+    einsum("ij,jk->ik", a, b)
+}
+
+// A size that is only a name is known when the program runs.
+def named(a: tensor<f32, [N, 3]>, b: tensor<f32, [3, K]>) -> tensor<f32, [N, K]> {
+    einsum("ij,jk->ik", a, b)
+}
+
+def main() -> i64 { 0 }

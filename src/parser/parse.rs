@@ -2894,6 +2894,9 @@ impl<'t> Parser<'t> {
                 effects,
                 span: span.merge(ret_span),
             })
+        } else if elems.is_empty() {
+            // Another way to write `unit`: one type, not two that do not fit.
+            Ok(AstType::Named("unit".to_owned(), span.merge(end)))
         } else {
             Ok(AstType::Tuple(elems, span.merge(end)))
         }
@@ -3953,6 +3956,15 @@ impl<'t> Parser<'t> {
     #[inline(never)]
     fn parse_paren_or_tuple_expr(&mut self, span: Span) -> Result<AstExpr, ParseError> {
         self.advance();
+        // `()`, the one value of `unit`.
+        if matches!(self.peek_tok(), Token::RParen) {
+            let end = self.current_span();
+            self.advance();
+            return Ok(AstExpr::Tuple {
+                elements: Vec::new(),
+                span: span.merge(end),
+            });
+        }
         self.with_expr_group(|p| {
             let first = p.parse_expr()?;
             if matches!(p.peek_tok(), Token::Comma) {

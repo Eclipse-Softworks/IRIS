@@ -1,8 +1,9 @@
 {
   "name": "iris-lang",
   "displayName": "IRIS Language",
-  "description": "Language tools for IRIS: run and stop programs, trace and native debugging, Test Explorer, CodeLens, diagnostics, formatting, profiling, documentation, snippets and build tasks.",
-  "version": "1.3.0",
+  "description": "The IRIS programming language: errors and fixes while you type, suggestions, run and debug (also backwards), tests, native windows, robotics (ROS 2) and microcontrollers. Installs the compiler for you.",
+  "version": "1.4.0",
+  "irisCompiler": "1.1.0-rc7",
   "publisher": "iris-lang",
   "engines": {
     "vscode": "^1.85.0"
@@ -10,18 +11,30 @@
   "categories": [
     "Programming Languages",
     "Debuggers",
+    "Snippets",
+    "Formatters",
+    "Testing",
     "Linters",
-    "Formatters"
+    "Machine Learning"
   ],
   "keywords": [
     "iris",
     "iris-lang",
-    "compiler",
-    "llvm",
-    "machine learning",
-    "dsl",
+    "programming language",
     "language server",
     "debugger",
+    "robotics",
+    "ros2",
+    "embedded",
+    "microcontroller",
+    "arduino",
+    "esp32",
+    "machine learning",
+    "autodiff",
+    "native gui",
+    "llvm",
+    "compiler",
+    "time travel debugging",
     "repl"
   ],
   "galleryBanner": {
@@ -506,6 +519,10 @@
         "icon": "$(heart)"
       },
       {
+        "command": "iris.install",
+        "title": "IRIS: Install IRIS"
+      },
+      {
         "command": "iris.setup",
         "title": "IRIS: Set Up Toolchain…"
       },
@@ -594,6 +611,9 @@
       ],
       "commandPalette": [
         {
+          "command": "iris.install"
+        },
+        {
           "command": "iris.runFile",
           "when": "resourceExtname == .iris"
         },
@@ -620,11 +640,11 @@
         },
         {
           "command": "iris.showIR",
-          "when": "resourceExtname == .iris"
+          "when": "resourceExtname == .iris && config.iris.expertCommands"
         },
         {
           "command": "iris.showLLVM",
-          "when": "resourceExtname == .iris"
+          "when": "resourceExtname == .iris && config.iris.expertCommands"
         },
         {
           "command": "iris.showVersion"
@@ -635,15 +655,15 @@
         },
         {
           "command": "iris.showGraph",
-          "when": "resourceExtname == .iris"
+          "when": "resourceExtname == .iris && config.iris.expertCommands"
         },
         {
           "command": "iris.showCuda",
-          "when": "resourceExtname == .iris"
+          "when": "resourceExtname == .iris && config.iris.expertCommands"
         },
         {
           "command": "iris.showSimd",
-          "when": "resourceExtname == .iris"
+          "when": "resourceExtname == .iris && config.iris.expertCommands"
         },
         {
           "command": "iris.explainError"
@@ -664,7 +684,7 @@
         },
         {
           "command": "iris.runBench",
-          "when": "resourceExtname == .iris"
+          "when": "resourceExtname == .iris && config.iris.expertCommands"
         },
         {
           "command": "iris.generateDocs",
@@ -674,7 +694,8 @@
           "command": "iris.pkg"
         },
         {
-          "command": "iris.diagnostics"
+          "command": "iris.diagnostics",
+          "when": "config.iris.expertCommands"
         },
         {
           "command": "iris.buildGui",
@@ -748,11 +769,11 @@
         },
         {
           "command": "iris.buildWithProfile",
-          "when": "resourceExtname == .iris"
+          "when": "resourceExtname == .iris && config.iris.expertCommands"
         },
         {
           "command": "iris.showMeta",
-          "when": "resourceExtname == .iris"
+          "when": "resourceExtname == .iris && config.iris.expertCommands"
         },
         {
           "command": "iris.setup"
@@ -830,7 +851,8 @@
         },
         {
           "command": "iris.buildWithProfile",
-          "group": "4_inspect@3"
+          "group": "4_inspect@3",
+          "when": "config.iris.expertCommands"
         }
       ]
     },
@@ -1017,6 +1039,11 @@
           "default": true,
           "scope": "resource",
           "description": "Show Debug Function above zero-argument helpers as well as main and tests."
+        },
+        "iris.expertCommands": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Also list the commands for work on the compiler itself: its intermediate code (IR, LLVM, CUDA, SIMD), builds with recorded runs, and benchmarks. **IRIS: Show Compiler Output…** is always there."
         }
       }
     },
@@ -1052,13 +1079,13 @@
         "steps": [
           {
             "id": "compiler",
-            "title": "Find the compiler",
-            "description": "The extension looks for `iris` by itself and shows its version in the status bar.\n[Check the toolchain](command:iris.doctor)\n[Choose a compiler](command:iris.selectExecutable)",
+            "title": "Install IRIS",
+            "description": "The extension needs the IRIS compiler. If you have it, the status bar shows its version.\n[Install IRIS](command:iris.install)\n[I have it already](command:iris.selectExecutable)",
             "media": {
               "markdown": "media/compiler.md"
             },
             "completionEvents": [
-              "onCommand:iris.doctor",
+              "onCommand:iris.install",
               "onCommand:iris.selectExecutable"
             ]
           },
@@ -1143,5 +1170,10 @@
     "@vscode/vsce": {
       "minimatch": "^11.0.8"
     }
-  }
+  },
+  "bugs": {
+    "url": "https://github.com/Eclipse-Softworks/IRIS/issues"
+  },
+  "homepage": "https://github.com/Eclipse-Softworks/IRIS#readme",
+  "qna": "https://github.com/Eclipse-Softworks/IRIS/discussions"
 }

@@ -1,5 +1,18 @@
 # IRIS Language Extension Changelog
 
+## 1.4.0
+
+Parts marked with * are in the compiler, and need one newer than 1.1.0-rc7. Older ones still work without them.
+
+- **Install IRIS from the editor.** If there is no compiler, a message offers to install it, and so do the Welcome page and **IRIS: Install IRIS**. It asks first, runs the project's own installer in a terminal and needs no administrator rights.
+- **Writing in larger programs is quicker*.** Suggestions no longer wait for the check of the file, and only the newest text is checked. In an accounting program with a window, suggestions after ten quick letters took about 18 seconds and are there at once now; the check after a change takes 0.5 seconds instead of 1.8.
+- **`Ctrl+T` finds functions and types in the whole project*,** and `Ctrl+F12` on a trait shows the types that implement it.
+- **Suggestions after a dot* know methods,** also those from traits and from files you bring in, and the variants of a choice after its name. Before, only fields appeared.
+- **Go to Definition opens your other files on Windows*.** Their address was wrong, so nothing happened.
+- **Debugging a loop*** shows the element under its own name. The debugger no longer stops in the body of a loop before the loop begins, and hides the compiler's helper variables.
+- **Fewer commands in the list.** Those for work on the compiler itself appear with `iris.expertCommands`.
+- The page of the extension is shorter and has pictures.
+
 ## 1.3.0
 
 Use it with a compiler built on 25 December 2026 or later. Older ones still work, without the parts marked with *.

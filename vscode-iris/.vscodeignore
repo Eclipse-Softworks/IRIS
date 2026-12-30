@@ -8,3 +8,4 @@ esbuild.mjs
 *.vsix
 test/**
 .vscode/**
+images/**

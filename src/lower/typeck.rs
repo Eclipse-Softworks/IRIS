@@ -182,6 +182,8 @@ pub struct TypeckReport {
     pub types: HashMap<(u32, u32), IrType>,
     /// Definite type errors.
     pub errors: Vec<Diagnostic>,
+    /// Results that nobody looks at (W0007).
+    pub warnings: Vec<Diagnostic>,
     /// An integer literal where a float is declared (`val x: f64 = 1`):
     /// lowering accepts these without converting.
     pub literal_coercions: Vec<Diagnostic>,
@@ -206,6 +208,13 @@ pub struct TypeckReport {
 /// The type of each local name, by where the name is written -- for a name
 /// that a pattern binds, where the pattern starts.
 pub(crate) type LocalTypes = HashMap<(u32, String), IrType>;
+
+/// What the checker found out about a program, for an editor.
+#[derive(Default)]
+pub(crate) struct Findings {
+    pub locals: LocalTypes,
+    pub warnings: Vec<Diagnostic>,
+}
 
 /// A type with holes.
 #[derive(Clone, Debug, PartialEq)]
@@ -361,6 +370,8 @@ struct Checker<'a> {
     not_reads: HashSet<(u32, u32)>,
     /// Expressions nothing uses the value of (`discarding`), by span.
     discarded: HashSet<(u32, u32)>,
+    /// The calls whose value is dropped, and what they call.
+    dropped: std::collections::BTreeMap<(u32, u32), String>,
     /// The parameter an assignment being checked changes: `c.n = c.n + 1`
     /// does not use `c` for anything else.
     assigning: Option<Slot>,
@@ -430,6 +441,7 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
         writes: Writes::default(),
         not_reads: HashSet::new(),
         discarded: HashSet::new(),
+        dropped: Default::default(),
         assigning: None,
         ret: None,
         asked_here: None,
@@ -583,10 +595,16 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
     // lowering). A span the parser synthesised (zero-width) gets none, and
     // neither does one two expressions share that solved to different types.
     let recorded = std::mem::take(&mut c.recorded);
+    let mut dropped = std::mem::take(&mut c.dropped);
     report.expressions = recorded.len();
     let mut ambiguous: HashSet<(u32, u32)> = HashSet::new();
     for (span, t) in recorded {
         let h = c.hint_of(&t);
+        if matches!(c.shallow(&t), Ty::Result(..)) {
+            if let Some(callee) = dropped.remove(&span) {
+                report.warnings.push(lost_result(span, &callee));
+            }
+        }
         match h.known() {
             Some(ir) => {
                 report.typed += 1;
@@ -627,6 +645,18 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
         }
     }
     report
+}
+
+/// W0007 for a call whose `result` nobody looks at: an `err` would go unseen.
+fn lost_result(at: (u32, u32), callee: &str) -> Diagnostic {
+    Diagnostic::warning(format!(
+        "nobody looks at the `result` of `{callee}`: an `err` would go unseen"
+    ))
+    .with_code("W0007")
+    .with_primary_span(at.0, at.1, None)
+    .with_help(
+        "add `?` to pass an `err` on, or look at it with `when`; `val _ = ..` says that it does not matter",
+    )
 }
 
 /// Whether `name` is a value the language knows without the program defining
@@ -1394,6 +1424,7 @@ impl<'a> Checker<'a> {
             IrType::ResultType(a, b) => {
                 Ty::Result(Box::new(self.ty_from_ir(a)), Box::new(self.ty_from_ir(b)))
             }
+            IrType::Tuple(ts) if ts.is_empty() => Ty::Named("unit".to_owned()),
             IrType::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.ty_from_ir(t)).collect()),
             IrType::Array { elem, len } => Ty::Array(Box::new(self.ty_from_ir(elem)), *len),
             IrType::Chan(e) => Ty::Chan(Box::new(self.ty_from_ir(e))),
@@ -1471,6 +1502,7 @@ impl<'a> Checker<'a> {
             Ty::Str => Hint::Known(IrType::Str),
             // The registered types, fields and methods included: lowering
             // compares them whole.
+            Ty::Named(n) if n == "unit" => Hint::Known(super::types::unit_type()),
             Ty::Named(n) => {
                 if let Some(variants) = self.reg.module.enum_def(&n) {
                     Hint::Known(IrType::Enum {
@@ -2622,6 +2654,8 @@ impl<'a> Checker<'a> {
             (P::ResultErr { binding }, Ty::Result(_, err)) => {
                 Some(Pat::Case(1, vec![payload(self, binding, err)?]))
             }
+            // `()` fits the only value of `unit`.
+            (P::Tuple(parts), _) if parts.is_empty() && is_unit(&ty) => Some(Pat::Any),
             (P::Tuple(parts), Ty::Tuple(_) | Ty::Named(_)) if self.parts_of(&ty).is_some() => {
                 let tys = self.parts_of(&ty)?;
                 if parts.len() != tys.len() {
@@ -3471,10 +3505,10 @@ impl<'a> Checker<'a> {
                 self.using(cond);
                 let c = self.infer(cond);
                 self.unify(&c, &Ty::Scalar(DType::Bool), cond.span(), Why::Condition);
-                self.infer_block(body);
+                self.infer_loop_body(body);
             }
             AstStmt::Loop { body, .. } => {
-                self.infer_block(body);
+                self.infer_loop_body(body);
             }
             AstStmt::ForRange {
                 var,
@@ -3493,7 +3527,7 @@ impl<'a> Checker<'a> {
                 }
                 self.scopes.push(HashMap::new());
                 self.bind_at(var.span, &var.name, a);
-                self.infer_block(body);
+                self.infer_loop_body(body);
                 self.scopes.pop();
             }
             AstStmt::ParFor {
@@ -3508,7 +3542,7 @@ impl<'a> Checker<'a> {
                 self.unify(&b, &a, end.span(), Why::Operand);
                 self.scopes.push(HashMap::new());
                 self.bind_at(var.span, &var.name, a);
-                self.infer_block(body);
+                self.infer_loop_body(body);
                 self.scopes.pop();
             }
             AstStmt::ForEach {
@@ -3518,7 +3552,7 @@ impl<'a> Checker<'a> {
                 let elem = self.passed_through(&it, iter.span());
                 self.scopes.push(HashMap::new());
                 self.bind_at(var.span, &var.name, elem);
-                self.infer_block(body);
+                self.infer_loop_body(body);
                 self.scopes.pop();
             }
             AstStmt::Return { value: Some(v), .. } => {
@@ -3651,6 +3685,7 @@ impl<'a> Checker<'a> {
     /// that returns nothing. The branches of an `if` or `when` there need not
     /// agree (`if c { step() } else { println("no") }`).
     fn discarding(&mut self, e: &AstExpr) {
+        self.dropping(e);
         let s = e.span();
         self.discarded.insert((s.start.0, s.end.0));
         match e {
@@ -3678,6 +3713,59 @@ impl<'a> Checker<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Notes the calls that give the value of `e`, which nobody uses.
+    fn dropping(&mut self, e: &AstExpr) {
+        let name = |full: &str| full.rsplit("__").next().unwrap_or(full).to_owned();
+        let callee = match e {
+            AstExpr::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                for tail in std::iter::once(then_block)
+                    .chain(else_block)
+                    .filter_map(|b| b.tail.as_ref())
+                {
+                    self.dropping(tail);
+                }
+                return;
+            }
+            AstExpr::When { arms, .. } => {
+                for arm in arms {
+                    self.dropping(&arm.body);
+                }
+                return;
+            }
+            AstExpr::Block(b) | AstExpr::Mask { body: b, .. } => {
+                if let Some(tail) = &b.tail {
+                    self.dropping(tail);
+                }
+                return;
+            }
+            AstExpr::Unsafe { body, .. } => return self.dropping(body),
+            AstExpr::Await { expr, .. } => match expr.as_ref() {
+                AstExpr::Call { callee, .. } => name(&callee.name),
+                AstExpr::MethodCall { method, .. } => name(method),
+                _ => "await".to_owned(),
+            },
+            AstExpr::Call { callee, .. } => name(&callee.name),
+            AstExpr::MethodCall { method, .. } => name(method),
+            _ => return,
+        };
+        let s = e.span();
+        if s.end.0 > s.start.0 {
+            self.dropped.insert((s.start.0, s.end.0), callee);
+        }
+    }
+
+    /// A loop has no value, so what its body ends with is dropped.
+    fn infer_loop_body(&mut self, body: &AstBlock) {
+        if let Some(tail) = &body.tail {
+            self.dropping(tail);
+        }
+        self.infer_block(body);
     }
 
     /// `e`'s value is used -- an operand, an argument, a condition, a
@@ -4037,6 +4125,7 @@ impl<'a> Checker<'a> {
                 }
                 self.join_ways(*span, &ways)
             }
+            AstExpr::Tuple { elements, .. } if elements.is_empty() => Ty::Named("unit".to_owned()),
             AstExpr::Tuple { elements, span } => {
                 let asked = self.asked.remove(&(span.start.0, span.end.0));
                 let found: Vec<Ty> = elements.iter().map(|e| self.infer(e)).collect();
@@ -6618,14 +6707,18 @@ pub(crate) fn keeps_locals() -> bool {
     KEEP_LOCALS.with(std::cell::Cell::get)
 }
 
-/// Runs `compile`, which checks a program on this thread, and returns the
-/// types of the program's local names: none if it stopped before the check.
-pub(crate) fn local_types_of(compile: impl FnOnce()) -> LocalTypes {
+/// Runs `compile`, which checks a program on this thread, and returns what
+/// the check found: nothing if it stopped before that.
+pub(crate) fn findings_of(compile: impl FnOnce()) -> Option<Findings> {
     REPORT.with(|r| r.borrow_mut().take());
     KEEP_LOCALS.with(|k| k.set(true));
     compile();
     KEEP_LOCALS.with(|k| k.set(false));
-    REPORT.with(|r| r.borrow_mut().take().map(|r| r.locals).unwrap_or_default())
+    let report = REPORT.with(|r| r.borrow_mut().take())?;
+    Some(Findings {
+        locals: report.locals,
+        warnings: report.warnings,
+    })
 }
 
 /// What the checker solved of an expression's type, for lowering: the
@@ -6807,6 +6900,23 @@ pub(crate) fn take_errors() -> Vec<crate::error::LowerError> {
                 crate::error::LowerError::rich(code, d)
             })
             .collect()
+    })
+}
+
+/// The checker's warnings about the program that was lowered last.
+pub(crate) fn take_warnings() -> Vec<Diagnostic> {
+    // They are for `findings_of`.
+    if keeps_locals() {
+        return Vec::new();
+    }
+    REPORT.with(|r| {
+        let mut slot = r.borrow_mut();
+        let mut warnings = slot
+            .as_mut()
+            .map(|report| std::mem::take(&mut report.warnings))
+            .unwrap_or_default();
+        warnings.sort_by_key(|w| w.spans.first().map(|s| s.start));
+        warnings
     })
 }
 

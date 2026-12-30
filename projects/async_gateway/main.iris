@@ -60,7 +60,8 @@ async def read_request(conn: TcpStream) -> str {
 }
 
 // Read, answer and close one connection: 1 if it was a request answered,
-// 0 for an empty connection or /shutdown (which also signals `stop`).
+// 0 for an empty connection, one that was closed before the answer, or
+// /shutdown (which also signals `stop`).
 async def connection(conn: TcpStream, stop: chan<i64>) -> i64 {
     val raw = await read_request(conn);
     val shutdown = len(raw) > 0 && request_path(raw) == "/shutdown";
@@ -71,14 +72,12 @@ async def connection(conn: TcpStream, stop: chan<i64>) -> i64 {
     } else {
         await handle(raw.clone())
     };
-    if len(response) > 0 {
-        tcp_write_all_checked(conn, response);
-    };
+    val answered = len(response) > 0 && is_ok(tcp_write_all_checked(conn, response));
     tcp_close_checked(conn);
     if shutdown {
         send(stop, 1)
     };
-    if len(raw) > 0 && shutdown == false { 1 } else { 0 }
+    if answered && shutdown == false { 1 } else { 0 }
 }
 
 // Accept until /shutdown, then finish the requests in flight; returns how

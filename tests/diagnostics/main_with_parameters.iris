@@ -1,0 +1,4 @@
+// expect: E0133 at 4:5
+// message: `main` takes no parameters
+
+def main(n: i64) -> i64 { n }

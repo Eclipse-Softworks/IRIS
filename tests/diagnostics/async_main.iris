@@ -1,0 +1,6 @@
+// expect: E0133 at 6:11
+// message: `main` cannot be `async`
+
+// It gave a task that nobody waited for: the program ended without a word, and nothing ran.
+def helper() -> i64 { 1 }
+async def main() -> i64 { helper() }

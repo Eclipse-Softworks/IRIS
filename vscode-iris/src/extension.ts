@@ -40,6 +40,7 @@ import {
     buildGlobalFlags,
     emitProvider,
 } from './commands';
+import { installCompiler } from './install';
 import { explainActions, runDiagCollection } from './problems';
 import { buildWithProfile, profile, showDocs } from './reports';
 import { ProgramRunner } from './runner';
@@ -109,6 +110,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         vscode.commands.registerCommand('iris.profileFile', (uri?: FileTarget) => profile(uri, getIrisExe, outputChannel)),
         vscode.commands.registerCommand('iris.buildWithProfile', (uri?: FileTarget) => buildWithProfile(uri, getIrisExe, outputChannel)),
         vscode.commands.registerCommand('iris.showMeta', () => showEmit('meta', getIrisExe, outputChannel)),
+        vscode.commands.registerCommand('iris.install', async () => {
+            if (!await installCompiler()) { return; }
+            await restartLsp(getIrisExe, serverOutputChannel, true);
+            const next = await vscode.window.showInformationMessage(
+                'IRIS is installed. New terminals know the command iris, too.', 'Create a Project',
+            );
+            if (next) { void vscode.commands.executeCommand('iris.newProject'); }
+        }),
         vscode.commands.registerCommand('iris.setup', () => setupToolchain(getIrisExe)),
         vscode.commands.registerCommand('iris.checkForUpdates', () => checkForUpdates(getIrisExe)),
         vscode.commands.registerCommand('iris.buildEmbedded', () => buildEmbedded(getIrisExe)),

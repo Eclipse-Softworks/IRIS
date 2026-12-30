@@ -187,6 +187,9 @@ pub(crate) fn emit_llvm_ir_for_live_worker(module: &IrModule) -> Result<String, 
     ))
 }
 
+/// The LLVM name of a `main` that `MAIN_STATUS` calls.
+pub(crate) const STARTED_MAIN: &str = "__iris_started_main";
+
 /// Like `emit_llvm_ir` but for native binary: renames the entry to `iris_main`
 /// and appends a C-compatible `main(i32, ptr)` wrapper.
 pub fn emit_llvm_ir_for_binary(module: &IrModule) -> Result<String, CodegenError> {
@@ -970,10 +973,12 @@ pub(crate) fn emit_llvm_ir_for_test_entry_with_target(
     target: Option<&str>,
 ) -> Result<String, CodegenError> {
     let mut base = emit_llvm_ir_impl(module, None, target)?;
+    let status = crate::pass::derive_ops::status_name(entry_name);
     let entry_fn = module
-        .functions()
-        .iter()
-        .find(|f| f.name == entry_name && f.params.is_empty())
+        .function_by_name(&status)
+        .or_else(|| {
+            (module.functions().iter()).find(|f| f.name == entry_name && f.params.is_empty())
+        })
         .ok_or_else(|| CodegenError::Unsupported {
             backend: "llvm".into(),
             detail: format!(
@@ -1465,9 +1470,8 @@ fn emit_llvm_ir_impl(
 
     let entry_llvm_name: Option<String> = for_binary.and_then(|_| {
         module
-            .functions()
-            .iter()
-            .find(|f| f.name == "main")
+            .function_by_name(crate::pass::derive_ops::MAIN_STATUS)
+            .or_else(|| module.functions().iter().find(|f| f.name == "main"))
             .map(|f| f.name.clone())
             .or_else(|| {
                 module
@@ -1477,6 +1481,9 @@ fn emit_llvm_ir_impl(
                     .map(|f| f.name.clone())
             })
     });
+
+    // `main` itself where another function starts the program: C has a `main`, too.
+    let main_has_starter = entry_llvm_name.as_deref() == Some(crate::pass::derive_ops::MAIN_STATUS);
 
     // Pre-compute call-graph recursion so `@__iris_chk_call_loc` only guards
     // functions that can participate in unbounded recursion cycles.
@@ -1533,10 +1540,15 @@ fn emit_llvm_ir_impl(
     for func in module.functions() {
         let llvm_name = if entry_llvm_name.as_deref() == Some(func.name.as_str()) {
             "iris_main"
+        } else if main_has_starter && func.name == "main" {
+            STARTED_MAIN
         } else {
             &func.name
         };
-        let entry_rename = entry_llvm_name.as_deref().map(|orig| (orig, "iris_main"));
+        let entry_rename = match main_has_starter {
+            true => Some(("main", STARTED_MAIN)),
+            false => entry_llvm_name.as_deref().map(|orig| (orig, "iris_main")),
+        };
         let entry_nn = nonneg_params
             .get(&func.name)
             .map(Vec::as_slice)

@@ -1,0 +1,172 @@
+`()`, the one value of `unit`: a success without a result.
+
+=== a result that only tells whether it worked
+--- main.iris
+def save(works: bool) -> result<unit, str> {
+    if works { ok(()) } else { err("disk full") }
+}
+
+def save_twice() -> result<unit, str> {
+    save(true)?
+    save(false)?
+    ok(())
+}
+
+def main() -> i64 {
+    when save(true) {
+        ok(()) => println("saved"),
+        err(e) => println(e),
+    }
+    when save_twice() {
+        ok(_) => println("saved twice"),
+        err(e) => println("failed: " + e),
+    }
+    if let ok(()) = save(true) { println("again") }
+    println(save(true))
+    println(save(true) == ok(()))
+    println(save(true) == save(false))
+    unwrap(save(true))
+    0
+}
+--- prints
+saved
+failed: disk full
+again
+ok(unit)
+true
+false
+
+=== unit and () are one type
+--- main.iris
+def a() -> () { () }
+def b() -> unit { a() }
+def c() { b() }
+def d(n: i64) -> unit {
+    if n > 0 { return () }
+    println("none")
+}
+
+def main() -> i64 {
+    val x: unit = a()
+    val y: () = b()
+    val z = ()
+    println(x == y)
+    println(z != c())
+    println(())
+    d(0)
+    d(1)
+    0
+}
+--- prints
+true
+false
+unit
+none
+
+=== () in records, choices, lists, maps, options, tuples and channels
+--- main.iris
+record Job { name: str, done: result<unit, str> }
+choice Step { Wait(unit), Go(i64) }
+
+def wrap[T](value: T) -> option<T> { some(value) }
+
+def main() -> i64 {
+    val job = Job { name: "a", done: ok(()) }
+    println(job.done)
+    for step in [Step.Wait(()), Step.Go(3)] {
+        when step {
+            Step.Wait(()) => println("wait"),
+            Step.Go(n) => println(n),
+        }
+    }
+    val many = [(), ()]
+    println(many)
+    val found: map<str, unit> = map()
+    map_set(found, "k", ())
+    println(map_get(found, "k"))
+    println(map_get(found, "z"))
+    println(wrap(()))
+    val pair = ((), 4)
+    println(pair)
+    val c: chan<result<unit, str>> = channel()
+    spawn { send(c, ok(())) }
+    println(recv(c))
+    0
+}
+--- prints
+ok(unit)
+wait
+3
+[unit, unit]
+some(unit)
+none
+some(unit)
+(unit, 4)
+ok(unit)
+
+=== through a trait object and out of a closure
+--- main.iris
+trait Store { def put(self, key: str) -> result<unit, str> }
+record Small { room: i64 }
+impl Store for Small {
+    def put(self, key: str) -> result<unit, str> {
+        if len(key) > self.room { return err("too long") }
+        ok(())
+    }
+}
+
+def main() -> i64 {
+    val stores: list<dyn Store> = [Small { room: 9 }, Small { room: 2 }]
+    for s in stores { println(s.put("abc")) }
+    val check = |n: i64| if n > 0 { ok(()) } else { err("no") }
+    val r: result<unit, str> = check(0)
+    println(r)
+    0
+}
+--- prints
+ok(unit)
+err("too long")
+err("no")
+
+=== () is no number
+--- main.iris
+def main() -> i64 {
+    val n: i64 = ()
+    n
+}
+--- refused
+E0202 at 2:18: mismatched types: expected `i64`, found `unit`
+
+=== the pattern () fits nothing else
+--- main.iris
+def main() -> i64 {
+    when 5 { () => 1, _ => 2 }
+}
+--- refused
+E0124 at 2:14: a tuple pattern cannot match `i64`
+
+=== the failure has to be handled as well
+--- main.iris
+def save() -> result<unit, str> { ok(()) }
+def main() -> i64 {
+    when save() { ok(()) => 1 }
+}
+--- refused
+E0210 at 3:5: this `when` does not handle `err(_)`
+
+=== a program whose main gives an err has failed
+--- main.iris
+choice Trouble { Full(str), Locked }
+def save(works: bool) -> result<unit, Trouble> {
+    if works { ok(()) } else { err(Trouble.Full("disk")) }
+}
+def main() -> result<unit, Trouble> {
+    println("start")
+    save(true)?
+    save(false)?
+    println("not reached")
+    ok(())
+}
+--- stops
+start
+exit 1

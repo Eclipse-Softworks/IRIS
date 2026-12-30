@@ -8,7 +8,26 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 
 ## [Unreleased]
 
+- **`ok(())` for work that succeeds without a value.** A function can return `result<unit, str>`, and `ok(()) =>` matches it. `()` is the value of `unit`, which is what a function without a return type gives. This is [an exception](STABILITY.md#sixth-exception-2026-12-30) to the freeze: the type was there, but its value could not be written.
 - **Installing with Scoop ends without an error.** The folder for the PowerShell completions was missing, so the last step printed one, although IRIS was installed.
+
+### Errors that disappeared
+
+- **A `main` that returns an `err` has failed.** The program writes the error to standard error and ends with exit code 1. Before, it wrote nothing and ended with 0. **A script can notice this:** it now sees the failure.
+- **Only a whole number that `main` returns is the exit code.** Text, a list or a record ended the program with a random one, and `true` with 1; these are 0 now.
+- **`async def main` and a `main` with parameters are errors (E0133).** The first never ran, and the second got random values. Wait for the `async` work in `main`: `def main() -> i64 { await run() }`.
+- **A `result` that nobody looks at gets a warning (W0007).** Add `?`, look at it with `when`, or write `val _ = save()` if it does not matter.
+- **`einsum` compares the sizes of its tensors** while compiling (E0204), as the specification says. `einsum("ij,jk->ik", a, b)` of a 2x3 and a 4x5 matrix was accepted.
+- **`iris test` reports functions with `@test`** whose names do not begin with `test_`. It passed over them and reported success. Tests can return a `result`: `ok(())` passes, an `err` fails with its text.
+
+### The editor
+
+- **Writing in larger programs is quicker.** The language server answers while it checks, checks only the newest text, and no longer does the work for brought modules twice. In an accounting program with a window, suggestions after ten quick letters took about 18 s and take 0.01 s; the check after a change takes 0.5 s instead of 1.8 s.
+- **Search in the whole project** (`Ctrl+T`), and from a trait to the types that implement it (`Ctrl+F12`).
+- **Suggestions after a dot know methods** and, after the name of a choice, its variants.
+- **Go to Definition opens your other files on Windows.** Their address was wrong.
+- **The debugger shows the element of a loop** by its name, does not stop in a loop before it begins, and hides the compiler's helper variables.
+- **VS Code extension 1.4.0** installs the compiler if there is none, and lists the commands for work on the compiler only with `iris.expertCommands`.
 
 ## [1.1.0-rc7] — 2026-12-29
 

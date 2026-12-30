@@ -2636,10 +2636,6 @@ pub fn lower(ast: &AstModule, module_name: &str) -> Result<IrModule, LowerError>
             hir.absorb(&report);
             typeck::publish(report);
         }
-        // An editor that asks for the types of names needs no code.
-        if typeck::keeps_locals() {
-            return Ok(module);
-        }
         crate::hir::install(&hir);
         if crate::hir::mode().as_deref() == Some("report") {
             hir.report(module_name);
@@ -6454,6 +6450,7 @@ impl<'m> Lowerer<'m> {
                 let resolved_name = self.resolve_unqualified_name(&ident.name);
                 self.scope.get(&resolved_name).map(|(_, ty)| ty.clone())
             }
+            AstExpr::Tuple { elements, .. } if elements.is_empty() => Some(types::unit_type()),
             AstExpr::Tuple { elements, .. } => Some(IrType::Tuple(
                 elements
                     .iter()
@@ -8417,7 +8414,11 @@ impl<'m> Lowerer<'m> {
                     elem_vals.push(v);
                     elem_tys.push(t);
                 }
-                let result_ty = IrType::Tuple(elem_tys);
+                let result_ty = if elem_tys.is_empty() {
+                    types::unit_type()
+                } else {
+                    IrType::Tuple(elem_tys)
+                };
                 let result = self.builder.fresh_value();
                 self.builder.push_instr(
                     IrInstr::MakeTuple {

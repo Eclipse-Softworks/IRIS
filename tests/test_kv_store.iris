@@ -27,23 +27,23 @@ def main() -> i64 {
     var changes = 0
     for n in 0..len(whole) + 1 {
         if n % 3 == 0 || n + 12 > len(whole) {
-            write_text(q, slice(whole, 0, n))
+            must(write_text(q, slice(whole, 0, n)))
             val c = must(kv_open(q))
             assert(c.lines >= changes)
             changes = c.lines
         }
     }
     assert(changes == 8)
-    write_text(q, slice(whole, 0, len(whole) - 5))
+    must(write_text(q, slice(whole, 0, len(whole) - 5)))
     var c = must(kv_open(q))
     must(kv_put(&mut c, "after", "cut"))
     assert(kv_lookup(must(kv_open(q)), "after") == some("cut"))
     // Damage in the middle is an error, not another value.
-    write_text(q, whole.replace("two", "tvo"))
+    must(write_text(q, whole.replace("two", "tvo")))
     assert(is_err(kv_open(q)))
     val (left, lost) = must(kv_salvage(q))
     assert(lost == 1 && kv_lookup(left, "plain") == some("one"))
-    write_text(q, "name=value\nother=1")
+    must(write_text(q, "name=value\nother=1"))
     assert(is_err(kv_open(q)))
     assert(is_err(kv_put(&mut must(kv_open("no_folder/x.log")), "a", "b")))
     // Many changes to few keys.

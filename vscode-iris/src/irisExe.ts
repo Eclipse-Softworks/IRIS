@@ -516,6 +516,12 @@ export function resetIrisExeCache(): void {
     probeCache.clear();
 }
 
+/** Whether no compiler is there at all, in contrast to one that does not start. */
+export function noCompilerFound(): boolean {
+    return !candidatePaths().some(candidate => candidate !== EXE_NAME && isFile(candidate))
+        && !probeIrisExe(EXE_NAME).ok;
+}
+
 /** Every candidate with its probe outcome, for diagnostics output. */
 export function diagnoseCandidates(): string[] {
     const lines: string[] = [];
