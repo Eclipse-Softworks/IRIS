@@ -26,6 +26,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **Search in the whole project** (`Ctrl+T`), and from a trait to the types that implement it (`Ctrl+F12`).
 - **Suggestions after a dot know methods** and, after the name of a choice, its variants.
 - **Go to Definition opens your other files on Windows.** Their address was wrong.
+- **Folders with letters such as `é` work.** Each `bring` of your own files was marked as an error there, also with such a user name.
 - **The debugger shows the element of a loop** by its name, does not stop in a loop before it begins, and hides the compiler's helper variables.
 - **VS Code extension 1.4.0** installs the compiler if there is none, and lists the commands for work on the compiler only with `iris.expertCommands`.
 

@@ -240,6 +240,46 @@ fn the_definition_in_another_file_can_be_opened() {
     );
 }
 
+/// The project is opened through a link. What the editor has open is the same file under another
+/// name, and an answer has to use the name that the editor knows.
+#[test]
+fn a_file_is_the_same_one_behind_a_link() {
+    let part = "pub def pick() -> i64 { 1 }\n";
+    let main = "bring \"../parts/part.iris\"\ndef main() -> i64 { pick() }\n";
+    let files = [("real/parts/part.iris", part), ("real/app/main.iris", main)];
+    let mut server = Server::new(&files);
+    let (real, link) = (server.folder.join("real"), server.folder.join("link"));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    assert!(Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&link, &real])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success());
+    server.open("link/app/main.iris", main);
+    let found = server.at("textDocument/definition", "link/app/main.iris", 1, 22);
+    assert_eq!(found["uri"], server.uri("link/parts/part.iris"));
+    server.open("real/parts/part.iris", &format!("\n\n{part}"));
+    let found = server.at("textDocument/definition", "link/app/main.iris", 1, 22);
+    assert_eq!(found["uri"], server.uri("real/parts/part.iris"));
+    assert_eq!(found["range"]["start"]["line"], 2);
+}
+
+/// An editor writes `é` as `%C3%A9`, which was read as two letters: nothing in the folder was found.
+#[test]
+fn a_folder_may_have_letters_of_any_language() {
+    let part = "pub def pick() -> i64 { 1 }\n";
+    let main = "bring \"part.iris\"\ndef main() -> i64 { pick() }\n";
+    let mut server = Server::new(&[("José/part.iris", part), ("José/main.iris", main)]);
+    server.open("Jos%C3%A9/main.iris", main);
+    assert_eq!(server.codes(), Vec::<String>::new());
+    let found = server.at("textDocument/definition", "Jos%C3%A9/main.iris", 1, 22);
+    assert_eq!(found["uri"], server.uri("Jos%C3%A9/part.iris"));
+}
+
 #[test]
 fn names_and_implementations_are_found_in_the_whole_folder() {
     let shapes = "pub trait Area {\n    def area(self) -> f64\n}\n";
