@@ -1062,26 +1062,44 @@ jobs:
           git add bucket/iris.json
           git diff --cached --quiet || (git commit -m "iris: Update to version ${VERSION}" && git push origin HEAD)
 
-      - name: Check Winget publish configuration
-        id: winget-cfg
+  # A job of its own, so that Winget cannot hold up the other package managers. It uses
+  # Microsoft's tool: an action from elsewhere may load others that are not allowed here,
+  # and then GitHub refuses the whole job.
+  publish-winget:
+    if: needs.release.result == 'success'
+    name: Submit to Winget
+    needs: [release]
+    environment: release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download SHA256SUMS artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sha256sums
+          path: sums
+
+      - name: Generate the manifests
         shell: bash
+        run: python packaging/generate_manifests.py --version "${GITHUB_REF#refs/tags/v}" --sums sums/SHA256SUMS.txt --out manifests
+
+      - name: Submit Winget manifests (optional)
+        shell: pwsh
         env:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
-          if [[ -n "${WINGET_TOKEN:-}" ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "[skip] WINGET_TOKEN not configured."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Submit Winget PR (optional)
-        if: steps.winget-cfg.outputs.enabled == 'true'
-        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # main
-        with:
-          identifier: EclipseSoftworks.IRIS
-          installers-regex: '\.exe$'
-          token: ${{ secrets.WINGET_TOKEN }}
+          if (-not $env:WINGET_TOKEN) {
+            Write-Output "[skip] WINGET_TOKEN not configured."
+            exit 0
+          }
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest/self-contained -OutFile wingetcreate.exe
+          $signature = Get-AuthenticodeSignature wingetcreate.exe
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+            throw "wingetcreate.exe is not signed by Microsoft"
+          }
+          ./wingetcreate.exe submit --token $env:WINGET_TOKEN manifests/winget
+          if ($LASTEXITCODE -ne 0) { throw "wingetcreate failed with $LASTEXITCODE" }
 
   publish-linux-repos:
     if: needs.release.outputs.prerelease == 'false'

@@ -6,6 +6,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 
 ---
 
+## [Unreleased]
+
+- **Installing with Scoop ends without an error.** The folder for the PowerShell completions was missing, so the last step printed one, although IRIS was installed.
+
 ## [1.1.0-rc7] — 2026-12-29
 
 A release candidate with one correction. The language and its library are still [frozen](STABILITY.md#final-stabilization).

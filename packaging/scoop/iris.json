@@ -17,6 +17,7 @@
     "bin\\iris.exe"
   ],
   "post_install": [
+    "New-Item -ItemType Directory -Force -Path \"$dir\\share\\iris\\completions\" | Out-Null",
     "& \"$dir\\bin\\iris.exe\" completions powershell | Set-Content -Path \"$dir\\share\\iris\\completions\\_iris.ps1\" -Encoding UTF8"
   ],
   "checkver": {
