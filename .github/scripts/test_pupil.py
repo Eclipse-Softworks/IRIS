@@ -303,6 +303,16 @@ class Pipeline(unittest.TestCase):
                         self.assertIn("tag=v"+version, output.read_text())
                         self.assertIn("prerelease="+str("-" in version).lower(), output.read_text())
 
+    def test_only_allowed_actions(self):
+        # The repository's list. GitHub refuses a whole job for one action that is not on it, also
+        # for one that an allowed action loads. winget-releaser did that, so it is left out here.
+        allowed = r"^(\./|actions/|github/|Swatinem/rust-cache@|dtolnay/rust-toolchain@|softprops/action-gh-release@|taiki-e/install-action@)"
+        for name, workflow in self.workflows.items():
+            for job in workflow["jobs"].values():
+                for used in [job.get("uses"), *(step.get("uses") for step in job.get("steps", []))]:
+                    if used:
+                        self.assertRegex(used, allowed, name)
+
     def test_release_and_bot_boundaries(self):
         release = self.workflows["release.yml"]["jobs"]
         self.assertEqual(release["qualification"]["uses"], "./.github/workflows/ci.yml")
@@ -315,6 +325,8 @@ class Pipeline(unittest.TestCase):
                           else "needs.release.result == 'success'")
                 self.assertEqual(job["if"], wanted)
                 self.assertEqual(job["environment"], "release")
+        # Winget cannot hold up Homebrew and Scoop.
+        self.assertNotIn("winget", str(release["publish-package-managers"]["steps"]).lower())
         bot = self.workflows["pupil.yml"]
         self.assertEqual(bot["on"], {"issue_comment": {"types": ["created"]}})
         job = bot["jobs"]["command"]

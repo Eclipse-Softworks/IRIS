@@ -115,6 +115,7 @@ def render_scoop(version: str, tag: str, sums: dict[str, str], placeholder: bool
         },
         "bin": ["bin\\iris.exe"],
         "post_install": [
+            "New-Item -ItemType Directory -Force -Path \"$dir\\share\\iris\\completions\" | Out-Null",
             "& \"$dir\\bin\\iris.exe\" completions powershell | Set-Content -Path \"$dir\\share\\iris\\completions\\_iris.ps1\" -Encoding UTF8"
         ],
         "checkver": {
@@ -333,13 +334,13 @@ def main() -> int:
     for sub in ("homebrew", "scoop", "winget", "aur"):
         (out / sub).mkdir(parents=True, exist_ok=True)
 
-    (out / "homebrew" / "iris.rb").write_text(render_homebrew(ver, tag, sums, args.placeholder), encoding="utf-8")
-    (out / "scoop" / "iris.json").write_text(render_scoop(ver, tag, sums, args.placeholder), encoding="utf-8")
+    (out / "homebrew" / "iris.rb").write_text(render_homebrew(ver, tag, sums, args.placeholder), encoding="utf-8", newline="\n")
+    (out / "scoop" / "iris.json").write_text(render_scoop(ver, tag, sums, args.placeholder), encoding="utf-8", newline="\n")
     for fname, content in render_winget(ver, tag, sums, args.placeholder).items():
-        (out / "winget" / fname).write_text(content, encoding="utf-8")
+        (out / "winget" / fname).write_text(content, encoding="utf-8", newline="\n")
     pkgbuild, srcinfo = render_aur(ver, tag, sums, args.placeholder)
-    (out / "aur" / "PKGBUILD").write_text(pkgbuild, encoding="utf-8")
-    (out / "aur" / ".SRCINFO").write_text(srcinfo, encoding="utf-8")
+    (out / "aur" / "PKGBUILD").write_text(pkgbuild, encoding="utf-8", newline="\n")
+    (out / "aur" / ".SRCINFO").write_text(srcinfo, encoding="utf-8", newline="\n")
 
     if args.check:
         verify_generated(out, ver)

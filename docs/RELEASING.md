@@ -41,7 +41,7 @@ Unsigned / unconfigured optional steps skip cleanly without failing a tag releas
 | **macOS Developer ID & Notarization** | `APPLE_CERT_P12_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_INSTALLER_IDENTITY`, `APPLE_NOTARY_KEY_BASE64`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID` (or `APPLE_ID` / `APPLE_APP_PASSWORD` / `APPLE_TEAM_ID`) | Signs Mach-O binaries + `libiris_ui_host.dylib`, signs/staples `.pkg` & `.dmg` via `installer/macos/sign_and_notarize.sh`. |
 | **Homebrew Tap** | `HOMEBREW_TAP_TOKEN` | Personal Access Token with push access to `Eclipse-Softworks/homebrew-tap`. |
 | **Scoop Bucket** | `SCOOP_BUCKET_TOKEN` | Personal Access Token with push access to `Eclipse-Softworks/scoop-bucket`. |
-| **Winget** | `WINGET_TOKEN` | GitHub PAT for `vedantmgoyal9/winget-releaser` PRs against `microsoft/winget-pkgs`. |
+| **Winget** | `WINGET_TOKEN` | GitHub PAT (`public_repo`) with which Microsoft's `wingetcreate` opens a pull request in `microsoft/winget-pkgs`. |
 | **VS Code Marketplace** | `VSCE_PAT` | Azure DevOps PAT for publisher `iris-lang`. |
 | **Open VSX** | `OVSX_PAT` | Access token for `ovsx publish`. |
 | **Linux APT / RPM GPG** | `GPG_PRIVATE_KEY`, `GPG_KEY_ID`, `GPG_PASSPHRASE` (optional) | Signs `dists/stable/Release.gpg`, `InRelease`, and `repomd.xml.asc`. |
