@@ -9,6 +9,7 @@ Parts marked with * are in the compiler, and need one newer than 1.1.0-rc7. Olde
 - **`Ctrl+T` finds functions and types in the whole project*,** and `Ctrl+F12` on a trait shows the types that implement it.
 - **Suggestions after a dot* know methods,** also those from traits and from files you bring in, and the variants of a choice after its name. Before, only fields appeared.
 - **Go to Definition opens your other files on Windows*.** Their address was wrong, so nothing happened.
+- **Folders with letters such as `é` work*.** Each `bring` of your own files was marked as an error there, also with such a user name.
 - **Debugging a loop*** shows the element under its own name. The debugger no longer stops in the body of a loop before the loop begins, and hides the compiler's helper variables.
 - **Fewer commands in the list.** Those for work on the compiler itself appear with `iris.expertCommands`.
 - The page of the extension is shorter and has pictures.

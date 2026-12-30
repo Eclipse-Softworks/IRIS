@@ -1500,13 +1500,26 @@ impl LspState {
     fn brought_file(&self, dir: Option<&Path>, rel: &str) -> Option<(String, String)> {
         let path = dir?.join(rel);
         let full = path.canonicalize().ok()?;
-        let uri = fs_path_to_uri(full.to_str()?);
-        // The editor writes the same place in its own way: `file:///c%3A/..`.
-        let same = |a: &str| percent_decode(a).to_lowercase();
-        let open = self.documents.iter().find(|(u, _)| same(u) == same(&uri));
-        let (uri, open) = match open {
+        // The editor writes the same place in its own way: `file:///c%3A/..`, or through a link.
+        let is_it = |uri: &str| {
+            let theirs = uri_to_file_path(uri).and_then(|p| p.canonicalize().ok());
+            theirs.as_ref() == Some(&full)
+        };
+        let (uri, open) = match self.documents.iter().find(|(uri, _)| is_it(uri)) {
             Some((theirs, text)) => (theirs.clone(), Some(text.clone())),
-            None => (uri, None),
+            None => {
+                // Without `..`, and still through the link that the editor came by.
+                let mut plain = std::path::PathBuf::new();
+                for part in path.components() {
+                    match part {
+                        std::path::Component::ParentDir => _ = plain.pop(),
+                        part => plain.push(part),
+                    }
+                }
+                let leads_there = plain.canonicalize().is_ok_and(|p| p == full);
+                let shown = if leads_there { &plain } else { &full };
+                (fs_path_to_uri(shown.to_str()?), None)
+            }
         };
         let text = open.or_else(|| std::fs::read_to_string(&path).ok())?;
         Some((uri, text))
@@ -3240,7 +3253,12 @@ fn fs_path_to_uri(path: &str) -> String {
     for c in path.trim_start_matches('/').chars() {
         match c {
             ' ' | '%' | '#' | '?' => address.push_str(&format!("%{:02X}", c as u32)),
-            c => address.push(c),
+            c if c.is_ascii() => address.push(c),
+            c => {
+                for byte in c.encode_utf8(&mut [0; 4]).bytes() {
+                    address.push_str(&format!("%{byte:02X}"));
+                }
+            }
         }
     }
     format!("file:///{address}")
@@ -3248,20 +3266,21 @@ fn fs_path_to_uri(path: &str) -> String {
 
 /// Minimal percent-decoder (handles %XX sequences in URIs).
 fn percent_decode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut bytes = s.bytes().peekable();
+    // Bytes, not letters: `é` is `%C3%A9`.
+    let mut out = Vec::with_capacity(s.len());
+    let mut bytes = s.bytes();
     while let Some(b) = bytes.next() {
         if b == b'%' {
             let h1 = bytes.next().and_then(|c| (c as char).to_digit(16));
             let h2 = bytes.next().and_then(|c| (c as char).to_digit(16));
             if let (Some(h1), Some(h2)) = (h1, h2) {
-                out.push((h1 * 16 + h2) as u8 as char);
+                out.push((h1 * 16 + h2) as u8);
             }
         } else {
-            out.push(b as char);
+            out.push(b);
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parse_source(source: &str) -> Option<crate::parser::ast::AstModule> {

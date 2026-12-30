@@ -8811,6 +8811,8 @@ Found 2026-12-30 with a project of several files that uses `std.ui`:
 - **No search over the project** and no way from a trait to its implementations.
 - **After a dot only fields were offered,** no methods and no variants.
 - **Go to Definition into another file** gave `file:///?/C:/…` on Windows, which opens nothing.
+- **In a folder with a letter such as `é`** every `bring` of an own file was an error (E0500) in the
+  editor: `%C3%A9` was read as two letters.
 - **The debugger** showed the element of a `for` loop under a helper's name, and stopped in the body
   of a loop before the loop began.
 
