@@ -219,3 +219,38 @@ fn exception_filter_and_debug_test_result() {
         "{messages:#?}"
     );
 }
+
+/// The debugger showed where in the list the loop was, under a name of the compiler's own, and not
+/// the element.
+#[test]
+fn a_loop_over_a_list_shows_its_element() {
+    let program = "def main() -> i64 {\n    var sum = 0\n    for metres in [40, 20] {\n        val half = if metres > 30 { metres } else { 1 }\n        sum = sum + half\n    }\n    0\n}\n";
+    let project = Project::new("loop", program);
+    let source = json!({ "path": project.0.join("main.iris") });
+    let messages = project.run(&[
+        ("initialize", json!({})),
+        ("launch", json!({})),
+        (
+            "setBreakpoints",
+            json!({ "source": source, "breakpoints": [{ "line": 5 }] }),
+        ),
+        ("configurationDone", json!({})),
+        ("variables", json!({ "variablesReference": 1 })),
+        ("disconnect", json!({})),
+    ]);
+    let shown = messages
+        .iter()
+        .find(|m| m["command"] == "variables")
+        .unwrap();
+    let mut names: Vec<_> = (shown["body"]["variables"].as_array().unwrap().iter())
+        .map(|v| {
+            format!(
+                "{} = {}",
+                v["name"].as_str().unwrap(),
+                v["value"].as_str().unwrap()
+            )
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["half = 40", "metres = 40", "sum = 0"]);
+}

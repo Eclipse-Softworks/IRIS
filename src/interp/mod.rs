@@ -575,7 +575,7 @@ impl fmt::Display for IrValue {
             IrValue::TaskGroup(_) => write!(f, "<task_group>"),
             IrValue::Atomic(cell) => write!(f, "atomic({})", cell.lock().unwrap()),
             IrValue::MutCell(cell) => write!(f, "&mut {}", cell.lock().unwrap()),
-            IrValue::Unit => write!(f, "()"),
+            IrValue::Unit => write!(f, "unit"),
             IrValue::Grad { value, tangent } => write!(f, "grad({}, {})", value, tangent),
             IrValue::Sparse(pairs) => write!(f, "sparse({} nonzeros)", pairs.len()),
             IrValue::TapeNode { op, .. } => write!(f, "tape_node({})", op),
@@ -1796,7 +1796,16 @@ impl<'m> Interpreter<'m> {
                 if let Some(ref trace) = self.trace_out {
                     if instr_idx == 0 {
                         for param in &block.params {
-                            if let Some(name) = &param.name {
+                            // Only the names of the program, and not where a `for` over
+                            // a list is or what an `if` gave.
+                            let made_here = |n: &str| {
+                                n.starts_with("__") || matches!(n, "if_result" | "when_result")
+                            };
+                            if let Some(name) = param.name.as_ref().filter(|n| !made_here(n)) {
+                                bindings.insert(name, param.id);
+                            }
+                            // `val half = if ..`: the value of the `if` has a name.
+                            if let Some(name) = func.value_names.get(&param.id) {
                                 bindings.insert(name, param.id);
                             }
                         }
@@ -2481,7 +2490,12 @@ impl<'m> Interpreter<'m> {
                             .iter()
                             .map(|&v| self.get(v))
                             .collect::<Result<Vec<_>, _>>()?;
-                        self.values.insert(*result, IrValue::Tuple(elem_vals));
+                        let made = if elem_vals.is_empty() {
+                            IrValue::Unit
+                        } else {
+                            IrValue::Tuple(elem_vals)
+                        };
+                        self.values.insert(*result, made);
                     }
 
                     IrInstr::GetElement {
@@ -7157,6 +7171,9 @@ fn eval_binop(
         //
         // Tuples and fixed arrays never get here: `DeriveOpsPass` compares
         // them part by part, for both backends (#201).
+        // `()` is the only value of its type.
+        (BinOp::CmpEq, Unit, Unit) => Ok(Bool(true)),
+        (BinOp::CmpNe, Unit, Unit) => Ok(Bool(false)),
         (BinOp::CmpEq, Enum(..), Enum(..))
         | (BinOp::CmpEq, Struct(_), Struct(_))
         | (BinOp::CmpEq, List(_), List(_))

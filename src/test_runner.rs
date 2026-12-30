@@ -379,6 +379,19 @@ fn test_file(path: &Path, filter: Option<TestFilter<'_>>) -> Result<FileResult, 
         .collect();
 
     let mut results = Vec::new();
+    // `@test` means nothing to IRIS. Such a function was passed over without a word.
+    for f in module.functions() {
+        let marked = f.attrs.iter().any(|a| a == "test") && !f.name.starts_with("test_");
+        if marked && filter.is_none_or(|s| s.matches(&f.name)) {
+            let reason = "not run: a test is a function without parameters whose name begins with \
+                          `test_`, and `@test` is not needed";
+            let outcome = Outcome::Fail {
+                reason: reason.to_owned(),
+                elapsed_ms: 0.0,
+            };
+            results.push((f.name.clone(), outcome));
+        }
+    }
     for name in test_fns {
         let outcome = run_one(&module, &name);
         results.push((name, outcome));

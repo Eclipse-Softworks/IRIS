@@ -515,6 +515,8 @@ fn run_stages(
     let started = std::time::Instant::now();
     crate::compiler::kept_parts::expand(ast_module)?;
     let mut ir_module = lower(ast_module, module_name)?;
+    let found = crate::lower::typeck::take_warnings();
+    warnings.extend(found.iter().filter_map(render_warning));
     codegen::build::report_step("typed and lowered it", started);
     let started = std::time::Instant::now();
     ir_module.source = take_pending_source();
@@ -531,6 +533,10 @@ fn run_stages(
     }
     if pipeline == PassPipeline::Debug {
         run_debug_passes(&mut ir_module)?;
+        return Ok(ir_module);
+    }
+    if pipeline == PassPipeline::Check {
+        run_checking_passes(&mut ir_module)?;
         return Ok(ir_module);
     }
     let mut pm = crate::pass::build_standard_pipeline();
@@ -725,6 +731,11 @@ fn compile_ast_inner(
         checked?;
         crate::compiler::kept_parts::expand(ast_module)?;
         let mut lowered = lower(ast_module, module_name)?;
+        let found = crate::lower::typeck::take_warnings();
+        found
+            .iter()
+            .filter_map(render_warning)
+            .for_each(run_cache::warn);
         lowered.source = take_pending_source();
         lowered
     };
@@ -858,13 +869,35 @@ enum PassPipeline {
     /// No inlining, DCE or unrolling, so every source function keeps its
     /// frame; line positions are re-attached after the passes.
     Debug,
+    /// Only the passes that can refuse a program: for an editor, which wants
+    /// to know what is wrong and builds nothing.
+    Check,
+}
+
+fn run_checking_passes(ir: &mut IrModule) -> Result<(), Error> {
+    use crate::pass::{
+        CfgBorrowCheckerPass, DropElaborationPass, ExhaustivePass, MonoPass, PassManager,
+        ShapeCheckPass,
+    };
+    let mut pm = PassManager::new();
+    pm.add_pass(crate::pass::validate::ValidatePass);
+    pm.add_pass(crate::pass::derive_ops::DeriveOpsPass);
+    pm.add_pass(crate::pass::type_infer::TypeInferPass);
+    pm.add_pass(MonoPass);
+    pm.add_pass(CfgBorrowCheckerPass);
+    pm.add_pass(DropElaborationPass);
+    pm.add_pass(crate::pass::tape::TapePass);
+    pm.add_pass(ShapeCheckPass);
+    pm.add_pass(ExhaustivePass);
+    pm.add_pass(crate::pass::async_lower::AsyncLowerPass);
+    pm.run(ir).map_err(|(_, e)| Error::Pass(e))
 }
 
 fn run_debug_passes(ir: &mut IrModule) -> Result<(), Error> {
     use crate::pass::type_infer::TypeInferPass;
     use crate::pass::validate::ValidatePass;
     use crate::pass::{
-        ConstFoldPass, CopyPropPass, ExhaustivePass, FramePoolScopePass, GcAnnotatePass, LicmPass,
+        ConstFoldPass, CopyPropPass, ExhaustivePass, FramePoolScopePass, GcAnnotatePass,
         OpExpandPass, PassManager, ShapeCheckPass, StrengthReducePass,
     };
     let mut pm = PassManager::new();
@@ -878,17 +911,16 @@ fn run_debug_passes(ir: &mut IrModule) -> Result<(), Error> {
     pm.add_pass(StrengthReducePass);
     pm.add_pass(CopyPropPass);
     pm.add_pass(OpExpandPass);
-    // Tail-call elimination before LICM, so a self-recursive function has
-    // become a loop by the time loop-invariant motion runs on it.
+    // Nothing is moved out of loops: a debugger stopped on a line of the body
+    // before the loop had begun, where its variables were not there yet.
     pm.add_pass(crate::pass::tail_call::TailCallPass);
-    pm.add_pass(LicmPass);
     pm.add_pass(ExhaustivePass);
     pm.add_pass(ShapeCheckPass);
     pm.add_pass(GcAnnotatePass);
     pm.add_pass(crate::pass::gc_annotate::DebugLocalLifetimes);
     pm.add_pass(FramePoolScopePass);
     pm.add_pass(crate::pass::async_lower::AsyncLowerPass);
-    // The passes above move (LICM), rewrite (constant folding, copy
+    // The passes above rewrite (constant folding, copy
     // propagation) and insert (GC annotation) instructions, which leaves
     // index-keyed positions stale. Capture line positions now and re-attach
     // them afterwards so native debug line tables match the source.
@@ -1240,34 +1272,79 @@ pub fn compile_file_text(
     compile_ast(&mut main_ast, module_name, emit, 1_000_000, 0, None)
 }
 
-/// The types that the checker gives the local names of `source`, for the
-/// language server. `path` is the file that the text belongs to, if it has
-/// one: the files it brings are found from there. A program with type errors
+/// What `examine` found in a program.
+#[derive(Default)]
+pub(crate) struct Examined {
+    pub error: Option<Error>,
+    pub findings: crate::lower::typeck::Findings,
+    /// Whether the program came as far as the check of its types.
+    pub typed: bool,
+}
+
+/// Checks `source` for the language server and builds nothing. `path` is the file that the text
+/// belongs to, if it has one: the files it brings are found from there. A program with type errors
 /// still has the types of the names that are right.
-pub(crate) fn local_types(
-    source: &str,
-    path: Option<&std::path::Path>,
-) -> crate::lower::typeck::LocalTypes {
-    let files = compiler::FileCompiler::new();
-    let ast = match path {
-        Some(path) if path.is_file() => files.compile_file_to_ast_with_text(path, source, &[]),
-        _ => files.compile_source_stdlib_only_to_ast(source, "main"),
+pub(crate) fn examine(source: &str, path: Option<&std::path::Path>) -> Examined {
+    let read = || {
+        let files = compiler::FileCompiler::new();
+        let ast = match path {
+            Some(path) => files.compile_file_to_ast_with_text(path, source, &[]),
+            None => files.compile_source_stdlib_only_to_ast(source, "main"),
+        };
+        ast.map(|ast| (files, ast))
     };
-    let Ok(mut ast) = ast else {
-        return Default::default();
+    let failed = |error| Examined {
+        error: Some(error),
+        ..Examined::default()
     };
+    let (files, mut ast) = match read() {
+        Ok(read) => read,
+        Err(e) => return failed(e),
+    };
+    // As for a program that is run: what the library has and nobody mentions can wait.
+    if files.leave_out_unused_library(&mut ast) {
+        ast.is_trial = true;
+        let found = examine_ast(&mut ast);
+        if found.error.as_ref().is_none_or(stands_without_library) {
+            return found;
+        }
+        ast = match read() {
+            Ok((_, ast)) => ast,
+            Err(e) => return failed(e),
+        };
+    }
+    examine_ast(&mut ast)
+}
+
+fn examine_ast(ast: &mut crate::parser::ast::AstModule) -> Examined {
     with_compiler_stack(ast.source_lines.clone(), || {
-        crate::lower::typeck::local_types_of(|| {
-            // Its errors are the diagnostics', which are made apart from this.
-            let _ = compile_ast_to_module_with_effect_mode_inner(
-                &mut ast,
-                "main",
-                None,
-                false,
-                PassPipeline::Debug,
-            );
-        })
+        let mut error = None;
+        let findings = crate::lower::typeck::findings_of(|| {
+            let strict = strict_effects_enabled();
+            let pipeline = PassPipeline::Check;
+            let compiled =
+                compile_ast_to_module_with_effect_mode_inner(ast, "main", None, strict, pipeline);
+            error = compiled.err();
+        });
+        Examined {
+            error,
+            typed: findings.is_some(),
+            findings: findings.unwrap_or_default(),
+        }
     })
+}
+
+/// Whether `error` would be the same with the whole library: it is not about a name that is not
+/// there, for which the library may have a likely one.
+fn stands_without_library(error: &Error) -> bool {
+    let about_names = ["E0100", "E0111", "E0115", "E0117"];
+    crate::diagnostics::error_to_diagnostics(error)
+        .iter()
+        .all(|d| {
+            d.code
+                .as_deref()
+                .is_some_and(|code| !about_names.contains(&code))
+        })
 }
 
 thread_local! {

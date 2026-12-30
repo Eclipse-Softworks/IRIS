@@ -21,7 +21,7 @@ git push origin v1.1.0-rc7
    - `x86_64-apple-darwin`, `aarch64-apple-darwin`
    Each target produces both a **full archive** (`bin/` + `LLVM` toolchain + `ucrt64` sysroot on Windows) and a **`-lightweight` archive** (`bin/` + `iris_ui_host` without LLVM).
 2. **Native platform installers (`installers`)** — Packages `.deb`, `.rpm`, `.pkg`, `.dmg`, Windows portable `.zip`, and Windows Inno Setup `.exe`.
-3. **VS Code extension (`extension`)** — Bundles `vscode-iris/iris-lang-*.vsix`.
+3. **VS Code extension (`extension`)** — Bundles `vscode-iris/iris-lang-*.vsix`. Its button **Install IRIS** installs the version in `irisCompiler` of `vscode-iris/package.json`: raise that together with the version in `Cargo.toml` (`npm test` compares them).
 4. **GitHub Release (`release`)** — Computes `SHA256SUMS.txt`, generates SLSA build-provenance attestations, and publishes all archives and installers.
 5. **Post-release automation** (runs when the corresponding secrets are present, after a second approval of the environment `release`; the first two also for release candidates):
    - `publish-extension` -> VS Code Marketplace & Open VSX

@@ -105,6 +105,14 @@ pub(super) fn fill_trait_object_methods(
     }
 }
 
+/// The type of `()` and of a call that returns nothing.
+pub(super) fn unit_type() -> IrType {
+    IrType::Struct {
+        name: "unit".to_owned(),
+        fields: Vec::new().into(),
+    }
+}
+
 /// The `unit` type (`-> unit`, `-> ()`, or no `-> T` at all).
 pub(super) fn is_unit_type(ty: &IrType) -> bool {
     matches!(ty, IrType::Struct { name, fields } if name == "unit" && fields.is_empty())

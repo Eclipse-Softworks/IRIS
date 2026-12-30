@@ -8753,7 +8753,8 @@ Found 2026-12-29 by writing an accounting program from the documentation alone:
 - **Files and the time of day.** `std.fs` could not move, rename or delete a file, and every time was UTC. It has `move_file`, `replace_file` and `delete_file` now, and `std.time` has `local_now`, `local_datetime` and `zone_minutes` (`tests/cases/files.txt`, `tests/time_zone.rs`).
 
 **Verified** in `tests/cases/operators.txt`, `tests/cases/text.txt` and `src/pass/effect_checker.rs`.
-**Still open from the same attempt:** a result without a value (`result<unit, E>`) cannot be made, because `ok(())` is not a value. `iris test` compiles the program once for every test, and prints colour codes into a pipe.
+A result without a value (`result<unit, E>`) could not be made; since 2026-12-30 `ok(())` does it (#333).
+**Still open from the same attempt:** `iris test` compiles the program once for every test, and prints colour codes into a pipe.
 
 ## 332. `2 ** 3` was 6 — **FIXED**
 
@@ -8764,6 +8765,57 @@ or a warning. Two stars without a space between them are refused after a value n
 
 **Verified** in `tests/diagnostics/python_power.iris`, `python_power_without_spaces.iris`,
 `python_power_in_text.iris` and `ok_star_dereference.iris`.
+
+## 333. `unit` was a type without a value — **FIXED**
+
+`result<unit, str>` was accepted as a type, but `ok(())` was a syntax error, so functions that only
+succeed or fail returned a number nobody needed. Found by writing an accounting program (#331).
+
+- `()` is a value and a pattern now. `()` and `unit` are one type; they were two that did not fit.
+- `err(e)` in a function that gives `result<unit, E>` was refused with E0207: the checker did not
+  pass `unit` on.
+- Native code wrote `ok(<val:22>)` for such a result. Both backends write `ok(unit)`.
+- The interpreter could not compare two `unit` values.
+
+**Verified** in `tests/cases/nothing.txt`, on both backends.
+
+## 334. Errors that disappeared — **FIXED**
+
+Found 2026-12-30 by trying what newcomers expect:
+
+- **A `main` that returned an `err`** ended with exit code 0 and wrote nothing. It writes
+  `error: ` and the error to standard error now, and ends with 1, also with `--emit eval`.
+- **A `main` that returned text, a list, a record or `true`** ended the program with a random exit
+  code, or with 1 for `true`. Only a whole number is an exit code now; anything else is 0.
+- **An `async def main`** never ran: the program ended at once, without a word. That is an error
+  now (E0133), and so is a `main` with parameters, which got random values.
+- **A `result` that nobody looked at** was dropped without a word. That is a warning now (W0007),
+  in the editor, too. 816 files of IRIS code had six such places. One was a mistake: the gateway in
+  `projects/async_gateway` counted an answer that it could not send.
+- **`einsum` accepted matrices that do not fit,** as 2x3 and 4x5 for `ij,jk->ik`, although the
+  specification says that shapes are checked. Sizes that are written as numbers are compared now
+  (E0204). One that is only a name (`N`) is not known until the program runs.
+- **`iris test` passed over functions with `@test`** and reported success. They are reported as
+  not run now. A test that returns `ok(())` passes; before, every test with a `result` failed.
+
+**Verified** in `tests/unseen_errors.rs` and `tests/diagnostics/einsum_sizes.iris`.
+
+## 335. The editor was slow in larger programs and could not find much — **FIXED**
+
+Found 2026-12-30 with a project of several files that uses `std.ui`:
+
+- **Every version of the text was checked, one after another,** and nothing was answered meanwhile.
+  Ten quick letters in `main.iris` of an accounting program meant about 18 s without suggestions.
+  A check runs in a thread of its own now, only for the newest text, and suggestions come in 0.01 s.
+- **A check did much work twice.** One change took 1.84 s and takes 0.52 s (release build).
+- **No search over the project** and no way from a trait to its implementations.
+- **After a dot only fields were offered,** no methods and no variants.
+- **Go to Definition into another file** gave `file:///?/C:/…` on Windows, which opens nothing.
+- **The debugger** showed the element of a `for` loop under a helper's name, and stopped in the body
+  of a loop before the loop began.
+
+The errors in the editor are the same as those of `iris check`: compared for 861 files, 132 of them with
+errors. **Verified** in `tests/lsp_server.rs`, `tests/dap_trace.rs` and the tests in `src/lsp/`.
 
 ## RC1 capability boundaries (2026-09-01)
 

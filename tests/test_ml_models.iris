@@ -132,7 +132,7 @@ def forests() -> i64 {
         for i in 0..5 { assert(to_str(trees_predict(m, matrix_row(x, 3, i))) == to_str(trees_predict(back, matrix_row(x, 3, i)))) }
         val text = unwrap(read_text(path))
         for part in 1..8 {
-            write_text(path, slice(text, 0, len(text) * part / 8))
+            unwrap(write_text(path, slice(text, 0, len(text) * part / 8)))
             assert(is_err(trees_load(path)))
         }
     }

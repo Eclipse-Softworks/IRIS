@@ -185,7 +185,11 @@ impl<'m> Lowerer<'m> {
                     vals.push(v);
                     tys.push(t);
                 }
-                let result_ty = IrType::Tuple(tys);
+                let result_ty = if tys.is_empty() {
+                    super::types::unit_type()
+                } else {
+                    IrType::Tuple(tys)
+                };
                 let result = self.builder.fresh_value();
                 self.builder.push_instr(
                     IrInstr::MakeTuple {

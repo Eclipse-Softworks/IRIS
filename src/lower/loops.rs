@@ -532,7 +532,7 @@ impl<'m> Lowerer<'m> {
                     label,
                     &body.assigns(),
                     Some(Counter {
-                        name: format!("{var}_index"),
+                        name: format!("__{var}_index"),
                         value: first,
                         ty: i64_ty(),
                         step: None,
@@ -564,6 +564,8 @@ impl<'m> Lowerer<'m> {
                             };
                             this.builder.push_instr(instr, Some(ty.clone()));
                             this.builder.note_pass(var, elem);
+                            // For a debugger, which showed only the index.
+                            this.builder.name_value(elem, var);
                             this.lending(MutBorrows::of(body), |this| {
                                 this.bind_copy(var, elem, ty)
                             });

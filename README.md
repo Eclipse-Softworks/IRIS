@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Eclipse-Softworks/IRIS/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Eclipse-Softworks/IRIS/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![VS Code extension](https://img.shields.io/badge/VS_Code-1.3.0-007ACC.svg)](vscode-iris/README.md)
+[![VS Code extension](https://img.shields.io/badge/VS_Code-1.4.0-007ACC.svg)](vscode-iris/README.md)
 
 IRIS is a statically typed programming language for programs that calculate, control and
 learn. It compiles to native code through LLVM, and runs the same program in an interpreter

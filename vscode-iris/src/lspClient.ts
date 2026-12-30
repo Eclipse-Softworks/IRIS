@@ -8,7 +8,9 @@ import {
     State,
 } from 'vscode-languageclient/node';
 import { updateStatusBar, clearVersionCache } from './statusBar';
-import { probeIrisExe, diagnoseCandidates, resetIrisExeCache, serverBinaryFor, consumeFallbackNotice } from './irisExe';
+import {
+    probeIrisExe, diagnoseCandidates, resetIrisExeCache, serverBinaryFor, consumeFallbackNotice, noCompilerFound,
+} from './irisExe';
 
 export let client: LanguageClient | undefined;
 let files: vscode.FileSystemWatcher | undefined;
@@ -66,22 +68,35 @@ async function reportBrokenExe(
     }
     serverOutputChannel.appendLine('');
     serverOutputChannel.appendLine(
-        'Fix: build the compiler (`cargo build`) so a working target/debug binary '
-        + 'exists, or set iris.executablePath to a binary that runs.'
+        'Fix: run the command "IRIS: Install IRIS", or set iris.executablePath to a compiler that runs.'
     );
+
+    if (noCompilerFound()) {
+        const answer = await vscode.window.showInformationMessage(
+            'IRIS is not installed yet. Without the compiler there are colours, but no errors, no suggestions and nothing runs.',
+            'Install IRIS',
+            'I Have It Already...',
+        );
+        if (answer === 'Install IRIS') {
+            void vscode.commands.executeCommand('iris.install');
+        } else if (answer) {
+            void vscode.commands.executeCommand('iris.selectExecutable');
+        }
+        return;
+    }
 
     const choice = await vscode.window.showErrorMessage(
         `IRIS language server did not start: ${reason}`,
+        'Install IRIS',
         'Auto-Detect / Browse...',
         'Show Details',
-        'Open Settings',
     );
-    if (choice === 'Auto-Detect / Browse...') {
+    if (choice === 'Install IRIS') {
+        void vscode.commands.executeCommand('iris.install');
+    } else if (choice === 'Auto-Detect / Browse...') {
         vscode.commands.executeCommand('iris.selectExecutable');
     } else if (choice === 'Show Details') {
         serverOutputChannel.show();
-    } else if (choice === 'Open Settings') {
-        vscode.commands.executeCommand('workbench.action.openSettings', 'iris.executablePath');
     }
 }
 

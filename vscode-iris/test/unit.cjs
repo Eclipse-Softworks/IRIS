@@ -34,7 +34,7 @@ const vscode = {
 // The small editor stub is just for the API boundaries used in each test.
 const js = buildSync({
     stdin: {
-        contents: ['debugAdapter', 'discovery', 'problems', 'commands', 'reports', 'runner', 'testController', 'targets']
+        contents: ['debugAdapter', 'discovery', 'problems', 'commands', 'reports', 'runner', 'testController', 'targets', 'install']
             .map(name => "export * from './" + name + "';").join('\n'),
         resolveDir: path.resolve(__dirname, '../src'),
     },
@@ -195,9 +195,10 @@ test('the manifest and the code name the same things', () => {
     }
     const sources = fs.readdirSync(path.resolve(__dirname, '../src'))
         .map(f => fs.readFileSync(path.resolve(__dirname, '../src', f), 'utf8')).join('\n');
+    const inMenus = JSON.stringify(menus);
     for (const key of Object.keys(configuration.properties)) {
         // The language client reads iris.trace.server itself.
-        assert.ok(key === 'iris.trace.server' || sources.includes("'" + key.slice(5) + "'"), 'a setting nothing reads: ' + key);
+        assert.ok(key === 'iris.trace.server' || sources.includes("'" + key.slice(5) + "'") || inMenus.includes('config.' + key), 'a setting nothing reads: ' + key);
     }
 });
 
@@ -272,4 +273,24 @@ test('debug tests wait for their own exit, preserve stderr and skip an early sto
     const aborted = start();
     cancel();
     assert.equal((await aborted).cancelled, true);
+});
+
+test('the install button takes the release that the extension is made for', () => {
+    const manifest = require('../package.json');
+    const cargo = fs.readFileSync(path.resolve(__dirname, '../../Cargo.toml'), 'utf8');
+    assert.equal(manifest.irisCompiler, cargo.match(/^version = "([^"]+)"/m)[1], 'raise irisCompiler with the compiler');
+    for (const [platform, shell, script] of [['win32', 'powershell.exe', 'install.ps1'], ['linux', 'bash', 'install.sh'], ['darwin', 'bash', 'install.sh']]) {
+        const command = iris.installCommand(platform);
+        const tag = 'v' + manifest.irisCompiler;
+        assert.equal(command.shell, shell);
+        // Script and compiler are of one release, and nothing of a branch that may change is run.
+        assert.equal(command.script, `https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/${tag}/installer/${script}`);
+        assert.ok(command.args.at(-1).includes(command.script) && command.args.at(-1).includes(tag + ' '));
+        assert.ok(!/master|main\b/.test(command.args.at(-1)));
+        // The options exist in the installer.
+        const source = fs.readFileSync(path.resolve(__dirname, '../../installer', script), 'utf8');
+        for (const option of platform === 'win32' ? ['Version', 'NoVscode', 'Yes'] : ['--version', '--no-vscode', '--yes']) {
+            assert.ok(source.includes(option) && command.args.at(-1).includes(option), option);
+        }
+    }
 });

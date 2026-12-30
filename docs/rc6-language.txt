@@ -847,6 +847,7 @@ explain E0129
 explain E0130
 explain E0131
 explain E0132
+explain E0133
 explain E0200
 explain E0201
 explain E0202
@@ -894,6 +895,7 @@ explain E0901
 explain E0902
 explain W0005
 explain W0006
+explain W0007
 stdlib-api sha256 3e8e4c7a4b05b23cb338d41a72c8066f5b16cfa7ee6205f2d7d3a4f258e69912
 symbol ! Bang
 symbol != NotEq

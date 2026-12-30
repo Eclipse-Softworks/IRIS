@@ -410,9 +410,10 @@ iris test                   # Run every zero-argument `test_*` function in the w
 The official VS Code extension (`vscode-iris/`) communicates with the built-in compiler servers:
 
 - **Language Server (`iris lsp`)**: real-time diagnostics (powered by incremental `QueryEngine` caching), hover types/docstrings/effects, rich completions (including all embedded `std.*` modules), go-to-definition, find-references, rename, semantic tokens, folding ranges, inlay hints, code actions, and document formatting via `iris fmt`.
+- **Project search**: `Ctrl+T` finds a function or type in any file of the open folder, and `Ctrl+F12` on a trait lists the types that implement it.
 - **Debug Adapter (`iris dap`)**: supports both trace-based interpreter debugging (including time-travel `stepBack` and `reverseContinue`) and native DWARF debugging (`gdb -i dap` / `lldb-dap`).
 
-**F5** runs the open file at full speed while no breakpoint is set, and prints its output as it appears. Click the gutter beside a statement to set a breakpoint, and F5 records the program and stops there. The extension also completes the functions of the standard library, adds the missing `bring` line, and opens the library's source when you ask for a definition.
+**F5** runs the open file at full speed while no breakpoint is set, and prints its output as it appears. Click the gutter beside a statement to set a breakpoint, and F5 records the program and stops there. If IRIS is not installed yet, the extension offers to do it (**IRIS: Install IRIS**). It also completes the functions of the standard library, adds the missing `bring` line, and opens the library's source when you ask for a definition.
 
 Set `iris.executablePath` in VS Code to a stable installed copy of `iris` (avoid pointing an active LSP server directly at a Cargo build directory you intend to overwrite during `cargo build`).
 
@@ -1772,6 +1773,8 @@ IRIS represents absence and recoverable failure explicitly in the type system:
 
 - **`option<T>`** (`some(v)` / `none()`): when a value may legitimately be absent (`map_get`, `parse_i64`, `find`).
 - **`result<T, E>`** (`ok(v)` / `err(e)`): when an operation can fail with diagnostic context.
+
+If a function has nothing to give when it works, let it return `result<unit, E>` and end with `ok(())`. A call whose `result` nobody looks at gets a warning (`W0007`), because an `err` would go unseen; write `val _ = save()` if it does not matter. `main` can return a `result`, too: an `err` is written to standard error, and the program ends with exit code 1.
 
 Use three ergonomic tools to compose them cleanly without deeply nested boilerplate:
 
@@ -3623,7 +3626,7 @@ Commit `iris.lock` alongside `iris.toml` so team builds pin exact commit SHAs an
 
 ### 18.2 Assertion-Backed Testing
 
-IRIS discovers and executes every zero-argument `test_*` function across your files when you run `iris test`. Every test function should return `0` after asserting real behavioral invariants—or pair built-in `assert(...)` with rich failure messages from **`std.testing`** (`assert_eq`, `assert_approx_eq`, `assert_str_eq`, `assert_true`, `assert_some`, `assert_none`, `assert_ok`, `assert_err`, `assert_list_eq`, `fail`):
+IRIS discovers and executes every zero-argument `test_*` function across your files when you run `iris test`. Every test function should return `0`, or `ok(())` where it uses `?`, after asserting real behavioral invariants—or pair built-in `assert(...)` with rich failure messages from **`std.testing`** (`assert_eq`, `assert_approx_eq`, `assert_str_eq`, `assert_true`, `assert_some`, `assert_none`, `assert_ok`, `assert_err`, `assert_list_eq`, `fail`):
 
 ```iris
 bring std.testing

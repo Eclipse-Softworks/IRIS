@@ -1197,7 +1197,7 @@ mod tests {
                 }
                 xs
             }
-            def main(n: i64) -> i64 {
+            def count(n: i64) -> i64 {
                 val xs = build(n)
                 list_len(xs)
             }

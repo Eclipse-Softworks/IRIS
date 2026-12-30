@@ -277,6 +277,9 @@ An ordered, heterogeneous, fixed-size collection:
 
 Elements are accessed by zero-based index: `val x = t.0`.
 
+The type `unit`, also written `()`, has one value: `()`. A function without a return type
+gives it.
+
 ### 3.6 Record Type (Struct)
 
 ```
@@ -330,6 +333,14 @@ Built-in error-handling type:
 
 - `ok(value)` — success value of type `T`
 - `err(error)` — error value of type `E`
+
+`result<unit, E>` is for work that succeeds without a value: `ok(())`, matched by `ok(())` or
+`ok(_)`.
+
+If nobody looks at a `result`, the compiler warns (W0007); `val _ = save()` says that it does not
+matter. If `main` returns an `err`, the program writes `error: ` and the error to standard error
+and ends with exit code 1. A whole number from `main` is the exit code, and anything else is 0.
+`main` is not `async` and has no parameters (E0133).
 
 Supports the `?` operator for error propagation (see §12).
 

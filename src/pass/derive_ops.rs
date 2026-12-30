@@ -40,6 +40,9 @@ pub(crate) const MAP_NOTE_KEY: &str = "map_note_key";
 pub(crate) const MAP_KEY_VALUES: &str = "map_key_values";
 /// The text of what the program's entry function returns, for evaluation.
 pub(crate) const RESULT_TEXT: &str = "__iris_result_text";
+/// What a program runs whose `main` returns a `result`: it writes an `err` to standard error and
+/// gives the exit status.
+pub(crate) const MAIN_STATUS: &str = "__iris_main_status";
 
 pub struct DeriveOpsPass;
 
@@ -58,10 +61,14 @@ impl Pass for DeriveOpsPass {
     }
 
     fn run(&mut self, module: &mut IrModule) -> Result<(), PassError> {
-        if let Some(func) = result_text(module) {
+        let mut own: Vec<IrFunction> = (module.functions().iter())
+            .filter_map(|f| status_of(f, module))
+            .collect();
+        own.extend(result_text(module));
+        for func in own {
             module
                 .add_function(func)
-                .expect("the entry's text function is added once");
+                .expect("the entry's own functions are added once");
         }
         let mut wanted: VecDeque<(Op, IrType)> = VecDeque::new();
         let mut functions = std::mem::take(&mut module.functions);
@@ -144,20 +151,28 @@ fn result_text(module: &IrModule) -> Option<IrFunction> {
     {
         return None;
     }
-    let callee = entry.name.clone();
     let mut b = IrFunctionBuilder::new(RESULT_TEXT.to_owned(), Vec::new(), IrType::Str);
-    let block = b.create_block(Some("entry"));
-    b.set_current_block(block);
-    let value = b.fresh_value();
-    b.push_instr(
-        IrInstr::Call {
-            result: Some(value),
-            callee,
-            args: Vec::new(),
-            result_ty: Some(ty.clone()),
-        },
-        Some(ty),
-    );
+    let value = call_entry(&mut b, entry);
+    if entry.name == "main" && matches!(ty, IrType::ResultType(..)) {
+        let failed = report_err(&mut b, value, &ty, module);
+        b.push_instr(IrInstr::ProcessExit { code: failed }, None);
+        // Not reached; a block ends in a jump or a return.
+        let nothing = b.fresh_value();
+        b.push_instr(
+            IrInstr::ConstStr {
+                result: nothing,
+                value: String::new(),
+            },
+            Some(IrType::Str),
+        );
+        b.push_instr(
+            IrInstr::Return {
+                values: vec![nothing],
+            },
+            None,
+        );
+        b.set_current_block(WORKED);
+    }
     let text = b.fresh_value();
     b.push_instr(
         IrInstr::ValueToStr {
@@ -167,6 +182,191 @@ fn result_text(module: &IrModule) -> Option<IrFunction> {
         Some(IrType::Str),
     );
     b.push_instr(IrInstr::Return { values: vec![text] }, None);
+    Some(b.build())
+}
+
+/// Starts `b` with a call of the entry function.
+fn call_entry(b: &mut IrFunctionBuilder, entry: &IrFunction) -> ValueId {
+    let block = b.create_block(Some("entry"));
+    b.set_current_block(block);
+    let value = b.fresh_value();
+    b.push_instr(
+        IrInstr::Call {
+            result: Some(value),
+            callee: entry.name.clone(),
+            args: Vec::new(),
+            result_ty: Some(entry.return_ty.clone()),
+        },
+        Some(entry.return_ty.clone()),
+    );
+    value
+}
+
+/// The block after `report_err` where the result is an `ok`: the second one that is made.
+const WORKED: BlockId = BlockId(1);
+
+/// Goes to `WORKED` unless `value`, the result of `main`, is an `err`. That is written to standard
+/// error, in the block that `b` goes on with. Returns the 1 to end the program with.
+fn report_err(
+    b: &mut IrFunctionBuilder,
+    value: ValueId,
+    ty: &IrType,
+    module: &IrModule,
+) -> ValueId {
+    let IrType::ResultType(_, err_ty) = ty else {
+        unreachable!("only a result can be an `err`")
+    };
+    let worked = b.create_block(Some("worked"));
+    debug_assert_eq!(worked, WORKED);
+    let failed = b.create_block(Some("failed"));
+    let is_ok = b.fresh_value();
+    b.push_instr(
+        IrInstr::IsOk {
+            result: is_ok,
+            operand: value,
+        },
+        Some(IrType::Scalar(DType::Bool)),
+    );
+    b.push_instr(
+        IrInstr::CondBr {
+            cond: is_ok,
+            then_block: worked,
+            then_args: Vec::new(),
+            else_block: failed,
+            else_args: Vec::new(),
+        },
+        None,
+    );
+    b.set_current_block(failed);
+    let shown = part_without_text(err_ty, module).is_none();
+    let start = b.fresh_value();
+    b.push_instr(
+        IrInstr::ConstStr {
+            result: start,
+            value: match shown {
+                true => "error: ".to_owned(),
+                false => "error: it returned an `err`".to_owned(),
+            },
+        },
+        Some(IrType::Str),
+    );
+    let mut message = start;
+    if shown {
+        let why = b.fresh_value();
+        b.push_instr(
+            IrInstr::ResultUnwrapErr {
+                result: why,
+                operand: value,
+                result_ty: (**err_ty).clone(),
+            },
+            Some((**err_ty).clone()),
+        );
+        let text = if **err_ty == IrType::Str {
+            why
+        } else {
+            let text = b.fresh_value();
+            b.push_instr(
+                IrInstr::ValueToStr {
+                    result: text,
+                    operand: why,
+                },
+                Some(IrType::Str),
+            );
+            text
+        };
+        message = b.fresh_value();
+        b.push_instr(
+            IrInstr::StrConcat {
+                result: message,
+                lhs: start,
+                rhs: text,
+            },
+            Some(IrType::Str),
+        );
+    }
+    let written = b.fresh_value();
+    b.push_instr(
+        IrInstr::BuiltinCall {
+            result: written,
+            name: "eprint_line".to_owned(),
+            args: vec![message],
+            result_ty: i64_ty(),
+        },
+        Some(i64_ty()),
+    );
+    number(b, 1)
+}
+
+fn number(b: &mut IrFunctionBuilder, value: i64) -> ValueId {
+    let result = b.fresh_value();
+    b.push_instr(
+        IrInstr::ConstInt {
+            result,
+            value,
+            ty: i64_ty(),
+        },
+        Some(i64_ty()),
+    );
+    result
+}
+
+/// The function that runs `started`, a `main` or a test, where that returns a `result`.
+pub(crate) fn status_name(started: &str) -> String {
+    match started {
+        "main" => MAIN_STATUS.to_owned(),
+        test => format!("__iris_status_of_{test}"),
+    }
+}
+
+/// `status_name` for a `main` or a test that returns a `result`. Without it an `err` of `main` went
+/// unseen: the program wrote nothing and ended as if it had worked. Also for a `main` that returns
+/// text, a list or anything else that is no number, and ended with a part of its address.
+fn status_of(started: &IrFunction, module: &IrModule) -> Option<IrFunction> {
+    let ty = started.return_ty.clone();
+    let name = status_name(&started.name);
+    let wanted = match started.name.as_str() {
+        // A native program ends with an `i64`, or with 0 where `main` gives nothing.
+        "main" => !is_unit(&ty) && ty != i64_ty(),
+        name => name.starts_with("test_") && matches!(ty, IrType::ResultType(..)),
+    };
+    if !wanted || !started.params.is_empty() || module.function_by_name(&name).is_some() {
+        return None;
+    }
+    let mut b = IrFunctionBuilder::new(name, Vec::new(), i64_ty());
+    let value = call_entry(&mut b, started);
+    let status = match &ty {
+        IrType::ResultType(..) => {
+            let failed = report_err(&mut b, value, &ty, module);
+            b.push_instr(
+                IrInstr::Return {
+                    values: vec![failed],
+                },
+                None,
+            );
+            b.set_current_block(WORKED);
+            number(&mut b, 0)
+        }
+        IrType::Scalar(t) if t.is_integer() => {
+            let status = b.fresh_value();
+            b.push_instr(
+                IrInstr::Cast {
+                    result: status,
+                    operand: value,
+                    from_ty: ty.clone(),
+                    to_ty: i64_ty(),
+                },
+                Some(i64_ty()),
+            );
+            status
+        }
+        _ => number(&mut b, 0),
+    };
+    b.push_instr(
+        IrInstr::Return {
+            values: vec![status],
+        },
+        None,
+    );
     Some(b.build())
 }
 
@@ -252,8 +452,16 @@ fn derives(op: Op, ty: &IrType, module: &IrModule) -> bool {
     };
     match op {
         Op::Show | Op::Json => {
+            // The runtime writes `()` itself, but does not know one in a container.
+            let holds_unit = |t: &IrType| match t {
+                IrType::List(e) | IrType::Option(e) | IrType::Map(_, e) => is_unit(e),
+                IrType::ResultType(a, b) => is_unit(a) || is_unit(b),
+                IrType::Tuple(ts) => ts.iter().any(is_unit),
+                _ => false,
+            };
             holds(&|t| {
                 matches!(t, IrType::Enum { .. } | IrType::Array { .. })
+                    || op == Op::Show && holds_unit(t)
                     || matches!(t, IrType::Struct { .. }) && (op == Op::Json || !is_unit(t))
             }) && part_without_text(ty, module).is_none()
         }

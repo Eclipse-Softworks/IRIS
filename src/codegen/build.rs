@@ -2848,7 +2848,11 @@ fn build_wasm_binary_impl(
                 .map(|(f, c)| {
                     format!(
                         "`{}` calls `{c}`",
-                        if f == "iris_main" { "main" } else { f }
+                        if f == "iris_main" || f == crate::codegen::llvm_ir::STARTED_MAIN {
+                            "main"
+                        } else {
+                            f
+                        }
                     )
                 })
                 .collect();

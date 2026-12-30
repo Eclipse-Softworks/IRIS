@@ -5376,6 +5376,8 @@ impl<'m> Lowerer<'m> {
             input_tys.push(ty);
         }
 
+        check_einsum_sizes(&notation, &input_tys, &args[1..])?;
+
         // Derive result type from the einsum notation and input shapes.
         let result_ty = derive_einsum_result_type(&notation, &input_tys).ok_or_else(|| {
             self.undetermined(span, "the element type of this einsum's tensor inputs")
@@ -5564,4 +5566,39 @@ impl<'m> Lowerer<'m> {
             _ => None,
         }
     }
+}
+
+/// E0204 where an index of `notation` stands for two sizes: `ij,jk->ik` of a 2x3 and a 4x5 matrix.
+/// A size that is only a name (`N`) is known when the program runs.
+fn check_einsum_sizes(notation: &str, tys: &[IrType], args: &[AstExpr]) -> Result<(), LowerError> {
+    use crate::ir::types::Dim;
+    let inputs = notation.split("->").next().unwrap_or_default();
+    let mut sizes: std::collections::HashMap<char, (u64, Span)> = Default::default();
+    for ((spec, ty), arg) in inputs.split(',').zip(tys).zip(args) {
+        let IrType::Tensor { shape, .. } = ty else {
+            continue;
+        };
+        for (index, dim) in spec.trim().chars().zip(&shape.0) {
+            let Dim::Literal(size) = dim else { continue };
+            let (first, at) = *sizes.entry(index).or_insert((*size, arg.span()));
+            if first == *size {
+                continue;
+            }
+            let here = arg.span();
+            let mut diag = crate::diagnostics::Diagnostic::error(format!(
+                "the shapes do not fit: `{index}` is {first} and {size} in `{notation}`"
+            ))
+            .with_primary_span(
+                here.start.0,
+                here.end.0,
+                Some(format!("`{index}` is {size} here")),
+            );
+            if at != here {
+                let label = Some(format!("`{index}` is {first} here"));
+                diag = diag.with_secondary_span(at.start.0, at.end.0, label);
+            }
+            return Err(LowerError::rich("E0204", diag));
+        }
+    }
+    Ok(())
 }

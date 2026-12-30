@@ -1,0 +1,8 @@
+// expect: E0204 at 5:28
+// message: `j` is 3 and 4
+
+def product(a: tensor<f32, [2, 3]>, b: tensor<f32, [4, 5]>) -> tensor<f32, [2, 5]> {
+    einsum("ij,jk->ik", a, b)
+}
+
+def main() -> i64 { 0 }

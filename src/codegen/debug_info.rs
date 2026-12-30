@@ -504,6 +504,12 @@ fn source_function<'m>(
     let llvm_name = llvm_name
         .strip_prefix(crate::codegen::llvm_ir::USER_SYMBOL_PREFIX)
         .unwrap_or(llvm_name);
+    if llvm_name == crate::codegen::llvm_ir::STARTED_MAIN {
+        return functions.get("main").copied();
+    }
+    if llvm_name == "iris_main" && functions.contains_key(crate::pass::derive_ops::MAIN_STATUS) {
+        return None;
+    }
     functions.get(llvm_name).copied().or_else(|| {
         (llvm_name == "iris_main").then(|| {
             functions

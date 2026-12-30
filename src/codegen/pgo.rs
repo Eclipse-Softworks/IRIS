@@ -160,8 +160,14 @@ fn functions(module: &IrModule, lines: &[&str]) -> Vec<Function> {
     for (i, line) in lines.iter().enumerate() {
         if line.starts_with("define ") && line.trim_end().ends_with('{') {
             let mut name = defined_name(line).unwrap_or_default();
-            if entry_alias && name == "iris_main" {
+            let status = crate::pass::derive_ops::MAIN_STATUS;
+            if name == crate::codegen::llvm_ir::STARTED_MAIN {
                 name = "main".to_owned();
+            } else if entry_alias && name == "iris_main" {
+                name = match module.function_by_name(status) {
+                    Some(_) => status.to_owned(),
+                    None => "main".to_owned(),
+                };
             }
             current = Some(Function {
                 name,

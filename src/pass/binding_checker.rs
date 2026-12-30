@@ -162,6 +162,9 @@ impl BindingChecker {
             self.check_type(&a.ty);
         }
         for f in &module.functions {
+            if f.name.name == "main" {
+                self.check_main(f);
+            }
             self.check_function(f);
         }
         for i in &module.impls {
@@ -301,6 +304,30 @@ impl BindingChecker {
             }
         }
         self.errors.push(("E0111", diag));
+    }
+
+    /// The program starts `main` and ends with it. An `async` one gave a task that nobody waited
+    /// for, so nothing ran; one with parameters got whatever was in the registers.
+    fn check_main(&mut self, main: &AstFunction) {
+        let at = main.name.span;
+        let error = |message: &str| {
+            Diagnostic::error(message).with_primary_span(at.start.0, at.end.0, None)
+        };
+        if main.is_async {
+            self.errors.push((
+                "E0133",
+                error("`main` cannot be `async`: nothing waits for the task that it would give")
+                    .with_help(
+                        "give the `async def` another name and wait for it: `def main() -> i64 { await run() }`",
+                    ),
+            ));
+        } else if !main.params.is_empty() {
+            self.errors.push((
+                "E0133",
+                error("`main` takes no parameters: nothing gives it any")
+                    .with_help("`args()` lists what the program was started with"),
+            ));
+        }
     }
 
     /// `bring std.name` where there is no such module.
