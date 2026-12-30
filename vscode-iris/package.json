@@ -3,7 +3,7 @@
   "displayName": "IRIS Language",
   "description": "The IRIS programming language: errors and fixes while you type, suggestions, run and debug (also backwards), tests, native windows, robotics (ROS 2) and microcontrollers. Installs the compiler for you.",
   "version": "1.4.0",
-  "irisCompiler": "1.1.0-rc7",
+  "irisCompiler": "1.1.0-rc8",
   "publisher": "iris-lang",
   "engines": {
     "vscode": "^1.85.0"

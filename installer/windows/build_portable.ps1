@@ -8,7 +8,7 @@
 # ──────────────────────────────────────────────────────────────────────────
 
 param(
-    [string]$Version = "1.1.0-rc7",
+    [string]$Version = "1.1.0-rc8",
     [string]$Arch = "x64",
     [switch]$SkipBuild
 )

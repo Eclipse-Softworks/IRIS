@@ -2,7 +2,7 @@
 
 ## 1.4.0
 
-Parts marked with * are in the compiler, and need one newer than 1.1.0-rc7. Older ones still work without them.
+Parts marked with * are in the compiler, and need 1.1.0-rc8 or newer. Older ones still work without them.
 
 - **Install IRIS from the editor.** If there is no compiler, a message offers to install it, and so do the Welcome page and **IRIS: Install IRIS**. It asks first, runs the project's own installer in a terminal and needs no administrator rights.
 - **Writing in larger programs is quicker*.** Suggestions no longer wait for the check of the file, and only the newest text is checked. In an accounting program with a window, suggestions after ten quick letters took about 18 seconds and are there at once now; the check after a change takes 0.5 seconds instead of 1.8.
