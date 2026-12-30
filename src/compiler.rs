@@ -128,12 +128,20 @@ pub fn source_map_for(main: &Path) -> Option<std::sync::Arc<SourceMap>> {
 /// A path as a message shows it: relative to the working directory when it is
 /// inside it, without Windows' `\\?\` prefix, with `/` separators.
 pub(crate) fn display_path(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    let plain = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
-    let shown = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| plain.strip_prefix(&cwd).ok().map(Path::to_path_buf))
-        .unwrap_or(plain);
+    let without_prefix = |path: &Path| {
+        let text = path.to_string_lossy();
+        PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+    };
+    let plain = without_prefix(path);
+    // The path may be the real one while the working directory is a link, or has a short name.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let real = cwd.canonicalize().map(|cwd| without_prefix(&cwd));
+    let inside = [Ok(cwd), real]
+        .into_iter()
+        .flatten()
+        .filter(|cwd| !cwd.as_os_str().is_empty())
+        .find_map(|cwd| Some(plain.strip_prefix(cwd).ok()?.to_path_buf()));
+    let shown = inside.unwrap_or(plain);
     shown.to_string_lossy().replace('\\', "/")
 }
 
