@@ -22,13 +22,13 @@ header-includes:
     - "\\setcounter{secnumdepth}{-2}"
     - "\\IfFileExists{fvextra.sty}{\\usepackage{fvextra}\\DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\\\\{\\},fontsize=\\small}}{}"
     - "\\makeatletter"
-    - "\\renewcommand{\\maketitle}{\\begin{titlepage}\\centering\\vspace*{1.4cm}\\includegraphics[width=0.30\\textwidth]{iris-logo.png}\\par\\vspace{1.1cm}{\\Huge\\bfseries\\@title\\par}\\vspace{0.5cm}{\\large\\color[HTML]{374151}Intermediate Representation for Intelligent Systems --- Version 1.1.0-rc7\\par}\\vspace{0.9cm}{\\color[HTML]{005EC3}\\rule{0.45\\textwidth}{1.6pt}}\\par\\vspace{1.0cm}{\\Large\\@author\\par}\\vspace{0.35cm}{\\normalsize\\color[HTML]{4B5563}\\@date\\par}\\vfill{\\small\\color[HTML]{6B7280}Complete Language Guide \\& Reference\\par}\\vspace{0.3cm}{\\small\\color[HTML]{6B7280}\\url{https://github.com/Eclipse-Softworks/IRIS}\\par}\\end{titlepage}}"
+    - "\\renewcommand{\\maketitle}{\\begin{titlepage}\\centering\\vspace*{1.4cm}\\includegraphics[width=0.30\\textwidth]{iris-logo.png}\\par\\vspace{1.1cm}{\\Huge\\bfseries\\@title\\par}\\vspace{0.5cm}{\\large\\color[HTML]{374151}Intermediate Representation for Intelligent Systems --- Version 1.1.0-rc8\\par}\\vspace{0.9cm}{\\color[HTML]{005EC3}\\rule{0.45\\textwidth}{1.6pt}}\\par\\vspace{1.0cm}{\\Large\\@author\\par}\\vspace{0.35cm}{\\normalsize\\color[HTML]{4B5563}\\@date\\par}\\vfill{\\small\\color[HTML]{6B7280}Complete Language Guide \\& Reference\\par}\\vspace{0.3cm}{\\small\\color[HTML]{6B7280}\\url{https://github.com/Eclipse-Softworks/IRIS}\\par}\\end{titlepage}}"
     - "\\makeatother"
 ---
 
 # The IRIS Programming Language
 
-**Intermediate Representation for Intelligent Systems — Version `1.1.0-rc7`**
+**Intermediate Representation for Intelligent Systems — Version `1.1.0-rc8`**
 
 \newpage
 
@@ -203,7 +203,7 @@ This book is written for programmers comfortable with general concepts in at lea
 - **If you are building standalone desktop GUI applications or vision tools**, read **Part V** (Chapters 16–17).
 - **For day-to-day workflows and real system designs**, use **Part VI** (Chapters 18–19) and **Appendices A–E** as your workbench reference.
 
-This edition targets the 1.1.0-rc7 release candidate. Check your compiler with `iris --version`. The examples that use a camera, a robot, or an external model runtime need additional hardware or libraries.
+This edition targets the 1.1.0-rc8 release candidate. Check your compiler with `iris --version`. The examples that use a camera, a robot, or an external model runtime need additional hardware or libraries.
 
 ---
 
@@ -300,7 +300,7 @@ On macOS and Linux:
 curl -fsSL https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.sh | bash
 ```
 
-Without a version it takes the newest finished release. To choose one, save the script and pass its tag: `.\install.ps1 -Version v1.1.0-rc7`, or `bash install.sh --version v1.1.0-rc7`. The tag has to be on the project's releases page. A download whose checksum does not match is not installed.
+Without a version it takes the newest finished release. To choose one, save the script and pass its tag: `.\install.ps1 -Version v1.1.0-rc8`, or `bash install.sh --version v1.1.0-rc8`. The tag has to be on the project's releases page. A download whose checksum does not match is not installed.
 
 #### Building from Source
 
@@ -4125,7 +4125,7 @@ The compiler and LSP (`find_source_warnings`) also flag unused variables, parame
 
 ---
 
-**Edition**: IRIS `1.1.0-rc7`
+**Edition**: IRIS `1.1.0-rc8`
 **Toolchain**: LLVM 23.1.1. The examples and the test suite of this edition were run on Windows x64 (MinGW UCRT64, `ld.lld`); Linux (`x86_64`) and macOS (`aarch64`) were tested with earlier versions
 **License**: Apache License 2.0 — see [LICENSE](../LICENSE)
 **Source**: [github.com/Eclipse-Softworks/IRIS](https://github.com/Eclipse-Softworks/IRIS)

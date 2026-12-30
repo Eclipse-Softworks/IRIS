@@ -1,6 +1,6 @@
 # Roadmap
 
-The current version is **1.1.0-rc7**, a release candidate. Language features are frozen;
+The current version is **1.1.0-rc8**, a release candidate. Language features are frozen;
 what changes now is correctness, compatibility, reliability and installation.
 [The changelog](CHANGELOG.md) tells what has been done, version by version.
 

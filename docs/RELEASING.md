@@ -11,8 +11,8 @@ For a local candidate, follow [RC6 verification](rc6-verification.md). The Nativ
 Pushing an annotated semver tag triggers the full release matrix:
 
 ```bash
-git tag -a v1.1.0-rc7 -m "IRIS v1.1.0-rc7"
-git push origin v1.1.0-rc7
+git tag -a v1.1.0-rc8 -m "IRIS v1.1.0-rc8"
+git push origin v1.1.0-rc8
 ```
 
 1. **Cross-platform builds (`build`)** — Builds `iris` (with `IRIS_GENERATE_PREBUILT=1` on native runners) and `iris_ui_host` across 6 targets:
@@ -54,7 +54,7 @@ Unsigned / unconfigured optional steps skip cleanly without failing a tag releas
 
 ```bash
 python3 packaging/generate_manifests.py \
-  --version 1.1.0-rc7 \
+  --version 1.1.0-rc8 \
   --sums release-files/SHA256SUMS.txt \
   --out dist-manifests \
   --check
@@ -80,7 +80,7 @@ Pass `-RequireSigning` in strict release pipelines to fail instead of skipping w
 
 ```bash
 bash installer/macos/sign_and_notarize.sh sign-binaries ./staging
-bash installer/macos/sign_and_notarize.sh notarize-installer installer/dist/IRIS-1.1.0-rc7-macos-arm64.pkg
+bash installer/macos/sign_and_notarize.sh notarize-installer installer/dist/IRIS-1.1.0-rc8-macos-arm64.pkg
 ```
 
 ---

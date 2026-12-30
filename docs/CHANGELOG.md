@@ -6,7 +6,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 
 ---
 
-## [Unreleased]
+## [1.1.0-rc8] — 2026-12-30
+
+A release candidate with corrections and a better editor. The language and its library are still [frozen](STABILITY.md#final-stabilization).
 
 - **`ok(())` for work that succeeds without a value.** A function can return `result<unit, str>`, and `ok(()) =>` matches it. `()` is the value of `unit`, which is what a function without a return type gives. This is [an exception](STABILITY.md#sixth-exception-2026-12-30) to the freeze: the type was there, but its value could not be written.
 - **Installing with Scoop ends without an error.** The folder for the PowerShell completions was missing, so the last step printed one, although IRIS was installed.

@@ -1,6 +1,6 @@
 [package]
 name = "iris_evolve_host"
-version = "1.1.0-rc7"
+version = "1.1.0-rc8"
 edition = "2021"
 description = "Dynamically loaded host runtime for standalone IRIS std.evolve programs"
 license = "Apache-2.0"

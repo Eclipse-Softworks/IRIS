@@ -1,6 +1,6 @@
 [package]
 name = "iris_net_tls"
-version = "1.1.0-rc7"
+version = "1.1.0-rc8"
 edition = "2021"
 description = "Native rustls TLS/mTLS transport library for IRIS std.net and std.http_server"
 license = "Apache-2.0"

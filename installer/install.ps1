@@ -9,7 +9,7 @@
 .EXAMPLE
     irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.ps1 | iex
 .EXAMPLE
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.ps1))) -Version v1.1.0-rc7
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Eclipse-Softworks/IRIS/master/installer/install.ps1))) -Version v1.1.0-rc8
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File installer\install.ps1 -InstallDir "$env:USERPROFILE\.iris"
 #>
