@@ -17,6 +17,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 - **Only a whole number that `main` returns is the exit code.** Text, a list or a record ended the program with a random one, and `true` with 1; these are 0 now.
 - **`async def main` and a `main` with parameters are errors (E0133).** The first never ran, and the second got random values. Wait for the `async` work in `main`: `def main() -> i64 { await run() }`.
 - **A `result` that nobody looks at gets a warning (W0007).** Add `?`, look at it with `when`, or write `val _ = save()` if it does not matter.
+- **Warnings name a file as errors do,** from the folder you are in, also if you came there by a link. They gave the full path.
 - **`einsum` compares the sizes of its tensors** while compiling (E0204), as the specification says. `einsum("ij,jk->ik", a, b)` of a 2x3 and a 4x5 matrix was accepted.
 - **`iris test` reports functions with `@test`** whose names do not begin with `test_`. It passed over them and reported success. Tests can return a `result`: `ok(())` passes, an `err` fails with its text.
 

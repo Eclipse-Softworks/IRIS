@@ -158,6 +158,31 @@ def main() -> i64 {{
     assert_eq!(warned_lines(&source), [7, 9, 10, 11, 12, 12, 14]);
 }
 
+/// A working directory behind a link, or with a short name as `RUNNER~1`, is the same folder.
+#[test]
+fn a_warning_names_the_file_as_seen_from_here() {
+    let source = format!("{SAVE}def main() -> i64 {{\n    save(true)\n    0\n}}\n");
+    let program = Program::new(&source);
+    let link = program.0.join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&program.0, &link).unwrap();
+    #[cfg(windows)]
+    assert!(Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&link, &program.0])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let out = Command::new(env!("CARGO_BIN_EXE_iris"))
+        .args(["run", "--no-cache", "main.iris"])
+        .current_dir(&link)
+        .output()
+        .unwrap();
+    let errors = text(&out.stderr);
+    assert!(errors.contains("--> main.iris:5:5"), "{errors}");
+}
+
 #[test]
 fn a_result_that_is_used_is_not() {
     let source = format!(
