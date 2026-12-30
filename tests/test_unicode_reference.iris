@@ -71,10 +71,39 @@ def categories() -> i64 {
     0
 }
 
+// Greek, Cyrillic, currency and common punctuation, checked against Python's
+// unicodedata.category (Unicode 15+ database).
+def scripts() -> i64 {
+    assert(is_letter(0x0416) && is_letter(0x0436));   // Ж, ж (Cyrillic)
+    assert(is_letter(0x03C0) && is_letter(0x03A9));   // π (Greek), Ω (Greek)
+    assert(is_letter(0x0401) && is_letter(0x045F));   // Ё, џ (Cyrillic)
+    assert(!is_letter(0x03A2) && !is_letter(0x0378)); // unassigned in Greek and Cyrillic blocks
+    assert(category(0x0416) == "Lu");   // Ж
+    assert(category(0x0436) == "Ll");   // ж
+    assert(category(0x03C0) == "Ll");   // π
+    assert(category(0x03A9) == "Lu");   // Ω
+    assert(category(0x03A2) == "Cn");   // unassigned
+    assert(category(0x24) == "Sc");     // $
+    assert(category(0x20AC) == "Sc");   // €
+    assert(category(0xA3) == "Sc");     // £
+    assert(category(0x2E) == "Po");     // .
+    assert(category(0x21) == "Po");     // !
+    assert(category(0x28) == "Ps");     // (
+    assert(category(0x29) == "Pe");     // )
+    assert(category(0x2D) == "Pd");     // -
+    assert(category(0x2014) == "Pd");   // em dash
+    assert(category(0x2019) == "Pf");   // right single quotation mark
+    assert(category(0x2026) == "Po");   // ellipsis
+    assert(category(0x2B) == "Sm");     // +
+    assert(category(0x5F) == "Pc");     // _
+    0
+}
+
 def main() -> i64 {
     utf8();
     properties();
     categories();
+    scripts();
     println("unicode reference ok");
     return 0
 }
