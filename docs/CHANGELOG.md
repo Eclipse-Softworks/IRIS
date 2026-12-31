@@ -6,6 +6,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 
 ---
 
+## [Unreleased]
+
+- **`i--` is now an error (E0005).** When the next line began with `i`, IRIS read both lines as `i - (-i)` and doubled the value. Write `i = i - 1` to decrement it. To subtract a negative value, separate the signs as in `a - -b`.
+
 ## [1.1.0-rc8] — 2026-12-30
 
 A release candidate with corrections and a better editor. The language and its library are still [frozen](STABILITY.md#final-stabilization).
