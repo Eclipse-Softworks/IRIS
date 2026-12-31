@@ -1,0 +1,8 @@
+// Issue #40. Python gives 7 for 5 - -2 and 2 for --2.
+def difference(a: i64, b: i64) -> i64 { a - -b }
+
+def main() -> i64 {
+    assert(difference(5, 2) == 7)
+    assert(f"{5- -2} {--2}" == "7 2")
+    0
+}

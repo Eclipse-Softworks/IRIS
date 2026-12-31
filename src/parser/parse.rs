@@ -3476,6 +3476,12 @@ impl<'t> Parser<'t> {
                 Token::Minus => AstBinOp::Sub,
                 _ => break,
             };
+            // Catch `i--` before unary minus can take its operand from the next line.
+            if self.peek_tok() == self.peek_next_tok()
+                && self.current_span().end == self.tokens[self.pos + 1].span.start
+            {
+                return Err(super::hints::no_postfix_operator(self.tokens, self.pos));
+            }
             self.advance();
             let rhs = self.parse_mul_expr()?;
             let span = lhs.span().merge(rhs.span());

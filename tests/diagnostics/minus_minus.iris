@@ -1,0 +1,16 @@
+// expect: E0005 at 9:6
+// message: IRIS has no `--` operator
+// fix: i = i - 1
+// fix-compiles
+
+// Issue #40. The parser used to read the next line as part of i - (-i).
+def count_down(n: i64) -> i64 {
+    var i = n
+    i--
+    i
+}
+
+def main() -> i64 {
+    println(count_down(3))
+    0
+}

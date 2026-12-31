@@ -230,31 +230,6 @@ fn improve_one(
         );
     }
 
-    // `i++` / `i--`.
-    if let (Some(op1), Some(name)) = (prev(1), prev(2)) {
-        let same = |a: &Token, b: &Token| std::mem::discriminant(a) == std::mem::discriminant(b);
-        if matches!(tok, Token::Plus | Token::Minus)
-            && same(tok, &op1.node)
-            && op1.span.end.0 == span.start.0
-        {
-            if let Token::Ident(var) = &name.node {
-                let sign = if matches!(tok, Token::Plus) { "+" } else { "-" };
-                let replacement = format!("{var} = {var} {sign} 1");
-                return rich(
-                    "E0005",
-                    Diagnostic::error(format!("IRIS has no `{sign}{sign}` operator"))
-                        .with_primary_span(op1.span.start.0, span.end.0, None)
-                        .with_fix(Fix::replace(
-                            format!("write `{replacement}`"),
-                            name.span.start.0,
-                            span.end.0,
-                            replacement,
-                        )),
-                );
-            }
-        }
-    }
-
     // `def f(x)`: a parameter without a type.
     if expected == "':'"
         && matches!(tok, Token::RParen | Token::Comma)
@@ -304,6 +279,46 @@ fn improve_one(
 
     // Anything else: keep the parser's own words, minus internal formatting.
     error
+}
+
+/// Offer an assignment only for a statement like `i--`, never inside `a--b`.
+pub(super) fn no_postfix_operator(tokens: &[Spanned<Token>], first: usize) -> ParseError {
+    let sign = &tokens[first].node;
+    let span = tokens[first].span.merge(tokens[first + 1].span);
+    let diag = Diagnostic::error(format!("IRIS has no `{sign}{sign}` operator")).with_primary_span(
+        span.start.0,
+        span.end.0,
+        None,
+    );
+
+    if let [.., before, name] = &tokens[..first] {
+        // A line break after `(` or `=` still leaves us inside an expression.
+        let starts_statement = matches!(before.node, Token::LBrace | Token::Semi | Token::RBrace)
+            || (name.newline_before && ends_a_value(&before.node));
+        let ends_statement = tokens.get(first + 2).is_some_and(|next| {
+            next.newline_before || matches!(next.node, Token::Semi | Token::RBrace | Token::Eof)
+        });
+        if starts_statement && ends_statement && !tokens[first].newline_before {
+            if let Token::Ident(var) = &name.node {
+                let replacement = format!("{var} = {var} {sign} 1");
+                return rich(
+                    "E0005",
+                    diag.with_fix(Fix::replace(
+                        format!("write `{replacement}`"),
+                        name.span.start.0,
+                        span.end.0,
+                        replacement,
+                    )),
+                );
+            }
+        }
+    }
+    let help = if matches!(sign, Token::Minus) {
+        "to decrement a variable, write `i = i - 1`. To subtract a negative value, write `a - -b`"
+    } else {
+        "to increment a variable, write `i = i + 1`"
+    };
+    rich("E0005", diag.with_help(help))
 }
 
 /// `2 ** 3`, a power in other languages. Read as `2 * (*3)` it would be 6 without a word, so
