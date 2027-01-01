@@ -483,3 +483,26 @@ fn every_error_code_in_the_compiler_is_explained() {
         "codes without an `iris explain` entry: {missing:?}"
     );
 }
+
+// Preprocessing precedes source mapping. Its file and line are in the message.
+#[test]
+fn unterminated_conditional_reports_its_location() {
+    let out = iris()
+        .args([
+            "--error-format",
+            "json",
+            "check",
+            "tests/diagnostics/preprocessor/unclosed_ifdef.iris",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    let diag: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(diag["code"], "E0501");
+    let message = diag["message"].as_str().unwrap();
+    assert!(
+        message.contains("unclosed_ifdef.iris:2:") && message.contains("#endif"),
+        "{message}"
+    );
+}
