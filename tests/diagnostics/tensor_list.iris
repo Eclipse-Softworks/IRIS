@@ -1,0 +1,8 @@
+// expect: E0005 at 6:12
+// fix: list<tensor<f32, [2]>>
+// fix-compiles
+
+def main() -> i64 {
+    val v: tensor<f32, [2]>[] = []
+    0
+}

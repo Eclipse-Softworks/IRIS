@@ -1,0 +1,5 @@
+// expect: E0003 at 4:16
+
+def main() -> i64 {
+    val s = "a\qb"; 0
+}

@@ -8,8 +8,10 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 
 ## [Unreleased]
 
-- `iris test` builds each selected file once and runs each test in its own process.
+- The compiler suggests `[1, 2]` for `vec![1, 2]` and `list<i64>` for `i64[]`.
 - **`i--` is now an error (E0005).** When the next line began with `i`, IRIS read both lines as `i - (-i)` and doubled the value. Write `i = i - 1` to decrement it. To subtract a negative value, separate the signs as in `a - -b`.
+- `iris test` builds each selected file once and runs each test in its own process.
+- `iris test` leaves colour codes out of redirected reports and honours `NO_COLOR`.
 
 ## [1.1.0-rc8] — 2026-12-30
 

@@ -1,0 +1,5 @@
+// expect: E0104 at 5:10
+
+model M { input x: tensor<f32, [1, 4]>
+  layer h Dense(units=3)
+  output zz }
