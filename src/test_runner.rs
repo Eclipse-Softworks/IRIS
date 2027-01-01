@@ -279,6 +279,25 @@ mod tests {
         );
         assert_eq!(compile_fail_expectation("def main() -> i64 { 0 }"), None);
     }
+
+    #[test]
+    fn color_requires_terminal_and_no_opt_out() {
+        use std::ffi::OsStr;
+        assert!(should_use_color(false, true, None));
+        assert!(should_use_color(false, true, Some(OsStr::new(""))));
+        assert!(!should_use_color(true, true, None));
+        assert!(!should_use_color(false, false, None));
+        assert!(!should_use_color(false, true, Some(OsStr::new("1"))));
+        assert!(!should_use_color(false, true, Some(OsStr::new("0"))));
+    }
+}
+
+fn should_use_color(
+    no_color_flag: bool,
+    stderr_is_terminal: bool,
+    no_color_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    !no_color_flag && stderr_is_terminal && no_color_env.is_none_or(|v| v.is_empty())
 }
 
 /// Selection for a test command. Editors need an unambiguous function name.
@@ -421,7 +440,11 @@ pub fn run_filtered_tests(
     filter: Option<TestFilter<'_>>,
     no_color: bool,
 ) -> Result<(), String> {
-    let color = !no_color;
+    let color = should_use_color(
+        no_color,
+        std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        std::env::var_os("NO_COLOR").as_deref(),
+    );
 
     let mut paths: Vec<PathBuf> = vec![];
     if let Some(f) = &file {

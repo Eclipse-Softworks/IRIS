@@ -2628,9 +2628,24 @@ impl<'t> Parser<'t> {
             });
         }
         self.depth += 1;
+        let start = self.current_span();
         let res = self.parse_type_inner();
         self.depth = self.depth.saturating_sub(1);
-        res
+        let ty = res?;
+        if matches!(self.peek_tok(), Token::LBracket)
+            && !self.at_line_start()
+            && matches!(self.peek_next_tok(), Token::RBracket)
+        {
+            let open = self.current_span();
+            let close = self.tokens[self.pos + 1].span;
+            if open.end == close.start {
+                return Err(super::hints::brackets_list_type(
+                    start.merge(ty.span()),
+                    open.merge(close),
+                ));
+            }
+        }
+        Ok(ty)
     }
 
     fn parse_type_inner(&mut self) -> Result<AstType, ParseError> {

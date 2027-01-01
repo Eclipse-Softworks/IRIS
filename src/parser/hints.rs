@@ -283,6 +283,43 @@ fn improve_one(
         }
     }
 
+    if let (Some(name), Token::Bang, Some(open)) = (prev(1), tok, tokens.get(idx + 1)) {
+        if matches!(&name.node, Token::Ident(w) if w == "vec")
+            && !tokens[idx].newline_before
+            && !open.newline_before
+            && matches!(open.node, Token::LBracket)
+        {
+            let mut diag =
+                Diagnostic::error("IRIS writes list literals as `[...]`, without `vec!`")
+                    .with_primary_span(name.span.start.0, span.end.0, None);
+            // Rust's repeat form has no corresponding literal. Only offer an
+            // edit for a complete bracketed list, and keep intervening comments.
+            if let Some(end) = super::parse::skip_balanced_tokens(
+                tokens,
+                idx + 1,
+                &Token::LBracket,
+                &Token::RBracket,
+            ) {
+                if !tokens[idx + 2..end]
+                    .iter()
+                    .any(|t| matches!(t.node, Token::Semi))
+                {
+                    diag = diag.with_fix(Fix {
+                        message: "use `[...]`".into(),
+                        edits: [name.span, span]
+                            .map(|s| Edit {
+                                start: s.start.0,
+                                end: s.end.0,
+                                replacement: String::new(),
+                            })
+                            .into(),
+                    });
+                }
+            }
+            return rich("E0005", diag);
+        }
+    }
+
     // Anything else: keep the parser's own words, minus internal formatting.
     error
 }
@@ -365,6 +402,30 @@ fn starts_statement(tok: &Token) -> bool {
             | Token::While
             | Token::For
             | Token::Return
+    )
+}
+
+/// The parser supplies the entire element type, including paths and tensor dimensions.
+pub(super) fn brackets_list_type(element: Span, brackets: Span) -> ParseError {
+    rich(
+        "E0005",
+        Diagnostic::error("IRIS writes a list type as `list<T>` instead of `T[]`")
+            .with_primary_span(element.start.0, brackets.end.0, None)
+            .with_fix(Fix {
+                message: "wrap the element type in `list<...>`".into(),
+                edits: vec![
+                    Edit {
+                        start: element.start.0,
+                        end: element.start.0,
+                        replacement: "list<".into(),
+                    },
+                    Edit {
+                        start: brackets.start.0,
+                        end: brackets.end.0,
+                        replacement: ">".into(),
+                    },
+                ],
+            }),
     )
 }
 

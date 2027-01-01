@@ -1,0 +1,8 @@
+// expect: E0005 at 6:12
+// fix: list<list<i64>>
+// fix-compiles
+
+def main() -> i64 {
+    val v: list<i64>[] = [[1, 2]]
+    0
+}

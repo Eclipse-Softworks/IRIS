@@ -1,0 +1,2 @@
+// E0501 on line 2, missing #endif
+#ifdef A
