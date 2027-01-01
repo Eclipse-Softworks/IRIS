@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import hashlib
 import io
+import json
 from pathlib import Path
 import sys
 import tarfile
@@ -79,6 +80,71 @@ class Monitoring(unittest.TestCase):
         self.runs["release"] = []
         self.assertFalse(report()["healthy"])
         self.assertEqual(report()["lanes"][-1]["state"], "missing")
+
+    def test_full_default_branch_soak_can_recover_a_fresh_failed_schedule(self):
+        scheduled = self.runs["runtime-soak"][0]
+        scheduled.update(conclusion="failure", created_at="2026-11-29T00:00:00Z")
+        manual = dict(id=42, head_branch="master", head_sha="b"*40, conclusion="success",
+                      created_at="2026-11-30T00:00:00Z")
+        hosts = ("linux-x64", "linux-arm64", "windows-x64", "macos-arm64")
+        artifacts = [dict(id=i, name="runtime-soak-"+host, size_in_bytes=1200, expired=False)
+                     for i, host in enumerate(hosts, 1)]
+        report = dict(commit=manual["head_sha"], requested_ms=7200000,
+                      elapsed_ms=7200015, passed=True)
+        last = report
+
+        def request(method, path):
+            self.assertEqual(method, "GET")
+            if "runtime-soak.yml/runs?event=workflow_dispatch" in path:
+                self.assertIn("branch=master", path)
+                return {"workflow_runs": [manual]}
+            if "/runs/42/artifacts" in path:
+                return {"artifacts": artifacts}
+            if path.endswith("/zip"):
+                if last is None:
+                    return b"truncated"
+                data = io.BytesIO()
+                with ZipFile(data, "w") as archive:
+                    payload = last if path.endswith("/4/zip") else report
+                    archive.writestr("runtime-soak.json", json.dumps(payload))
+                return data.getvalue()
+            return self.request(method, path)
+
+        def check():
+            return health("org/iris", request, self.now)
+
+        recovered = check()
+        self.assertTrue(recovered["healthy"])
+        lane = recovered["lanes"][2]
+        self.assertEqual(lane["sha"], manual["head_sha"])
+        self.assertTrue(lane["url"].endswith("/42"))
+        self.assertTrue(lane["recovered_from"].endswith("/3"))
+        self.assertIn("recovered", health_markdown(recovered))
+        for change in (dict(requested_ms=15000), dict(elapsed_ms=3000),
+                       dict(commit="c"*40), dict(passed=False)):
+            last = dict(report, **change)
+            self.assertFalse(check()["healthy"], change)
+        last = None
+        self.assertIn("/runs/3/job/77", health_markdown(check()))
+        last = report
+        for change in (dict(head_branch="other"), dict(conclusion="failure"),
+                       dict(created_at="2026-11-28T00:00:00Z")):
+            with patch.dict(manual, change):
+                self.assertFalse(check()["healthy"], change)
+        with patch.dict(self.runs["ci"][0], {"status": "pending", "conclusion": None}):
+            self.assertFalse(check()["healthy"])
+        with patch.dict(artifacts[0], {"size_in_bytes": 2**24}):
+            self.assertFalse(check()["healthy"])
+        with patch.dict(scheduled, {"created_at": "2026-11-01T00:00:00Z"}):
+            self.assertFalse(check()["healthy"])
+        with patch.dict(scheduled, {"conclusion": None, "status": "in_progress"}):
+            self.assertFalse(check()["healthy"])
+        with patch.dict(artifacts[-1], {"expired": True}):
+            self.assertFalse(check()["healthy"])
+        artifacts.pop()
+        self.assertFalse(check()["healthy"])
+        self.runs["runtime-soak"].clear()
+        self.assertFalse(check()["healthy"])
 
     def test_failed_release(self):
         self.runs["release"][0]["conclusion"] = "failure"
