@@ -1,0 +1,6 @@
+// expect: E0005 at 5:18
+// message: `? :`
+
+def main() -> i64 {
+    val x = true ? 1 : 2; x
+}

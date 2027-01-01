@@ -779,6 +779,17 @@ impl<'src> Lexer<'src> {
                     )),
             ));
         }
+        if matches!(ch, b'^' | b'~') {
+            let message = if ch == b'^' {
+                "write bitwise XOR with `bxor(1, 2)`"
+            } else {
+                "invert the bits with `bitnot(5)`"
+            };
+            return Err(ParseError::rich(
+                "E0001",
+                Diagnostic::error(message).with_primary_span(start, start + 1, None),
+            ));
+        }
         Err(ParseError::UnexpectedChar {
             ch: self.current_char().unwrap_or(ch as char),
             pos: start,

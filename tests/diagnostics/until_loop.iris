@@ -1,0 +1,8 @@
+// expect: E0005 at 7:22
+// message: while !
+// fix: while !done
+// fix-compiles
+
+def main() -> i64 {
+    val done = true; until done { println(1) }; 0
+}

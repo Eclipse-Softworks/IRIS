@@ -1,0 +1,7 @@
+// expect: E0005 at 6:10
+// message: square brackets
+// fix: Get[T]
+// fix-compiles
+
+trait Get<T> { def get(self) -> T }
+def main() -> i64 { 0 }

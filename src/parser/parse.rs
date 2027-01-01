@@ -196,7 +196,7 @@ pub struct Parser<'t> {
     nested: super::nested_patterns::NestedPatterns,
 }
 
-fn skip_balanced_tokens(
+pub(super) fn skip_balanced_tokens(
     tokens: &[Spanned<Token>],
     mut idx: usize,
     open: &Token,

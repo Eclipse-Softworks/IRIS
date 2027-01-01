@@ -1,0 +1,8 @@
+// expect: E0005 at 7:9
+// message: for i in 0..3
+// fix: for i in 0..3
+// fix-compiles
+
+def main() -> i64 {
+    for (i in 0..3) { println(i) }; 0
+}

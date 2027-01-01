@@ -1,0 +1,8 @@
+// expect: E0005 at 7:8
+// message: IRIS writes `not` as `!`
+// fix: if !true
+// fix-compiles
+
+def main() -> i64 {
+    if not true { 1 } else { 0 }
+}

@@ -1,0 +1,8 @@
+// expect: E0005 at 7:16
+// message: `when`
+// fix: when x
+// fix-compiles
+
+def main() -> i64 {
+    val x = 1; switch x { 1 => 2, _ => 3 }
+}

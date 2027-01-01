@@ -1,0 +1,6 @@
+// expect: E0001 at 5:7
+// message: bxor
+
+def main() -> i64 {
+    1 ^ 2
+}

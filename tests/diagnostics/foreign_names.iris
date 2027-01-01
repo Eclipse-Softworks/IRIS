@@ -1,0 +1,24 @@
+// expect: ok
+// IRIS SPEC, identifiers, patterns and propagation.
+
+record Pair[T] { left: T, right: T }
+
+def identity(x: result<i64, str>) -> result<i64, str> {
+    val n = x?
+    ok(n)
+}
+
+def main() -> i64 {
+    val switch = 1
+    val do = 2
+    val lambda = 3
+    val new = 4
+    val throw = 5
+    val foreach = 6
+    val unless = 7
+    val until = 8
+    val not = true
+    val numbers: [i64; 3] = [1, 2, 3]
+    for (a, b) in list((1, 2), (3, 4)) { println(a + b) }
+    if not { switch + do + lambda + new + throw + foreach + unless + until } else { numbers[0] }
+}
