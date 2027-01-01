@@ -1,0 +1,9 @@
+// expect: E0005 at 7:12
+// fix: list<geo.Point>
+// fix-compiles
+
+mod geo { pub record Point { x: i64 } }
+def main() -> i64 {
+    val v: geo.Point[] = []
+    0
+}

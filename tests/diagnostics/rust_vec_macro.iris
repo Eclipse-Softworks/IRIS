@@ -1,0 +1,8 @@
+// expect: E0005 at 6:13
+// fix: val v = [1, 2]
+// fix-compiles
+
+def main() -> i64 {
+    val v = vec![1, 2]
+    return v[0]
+}
