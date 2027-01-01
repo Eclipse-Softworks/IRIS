@@ -1,0 +1,6 @@
+// expect: E0001 at 5:5
+// message: bitnot
+
+def main() -> i64 {
+    ~5
+}

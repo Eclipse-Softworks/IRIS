@@ -1,0 +1,8 @@
+// expect: E0005 at 7:13
+// message: to_str
+// fix: to_str(3)
+// fix-compiles
+
+def main() -> i64 {
+    println(str(3)); 0
+}

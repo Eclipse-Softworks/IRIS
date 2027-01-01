@@ -1,0 +1,6 @@
+// expect: E0005 at 5:5
+// message: `loop
+
+def main() -> i64 {
+    do { println(1) } while false; 0
+}

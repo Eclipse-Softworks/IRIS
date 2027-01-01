@@ -1,0 +1,8 @@
+// expect: E0005 at 7:10
+// message: `==`
+// fix: 1 == 1
+// fix-compiles
+
+def main() -> i64 {
+    if 1 === 1 { 1 } else { 0 }
+}

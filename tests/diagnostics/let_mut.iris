@@ -1,0 +1,8 @@
+// expect: E0005 at 7:5
+// message: `var`
+// fix: var x
+// fix-compiles
+
+def main() -> i64 {
+    let mut x = 1; x = 2; x
+}

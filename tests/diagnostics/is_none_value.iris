@@ -1,0 +1,6 @@
+// expect: E0005 at 5:37
+// message: is_none
+
+def main() -> i64 {
+    val a: option<i64> = none; if a is none { 1 } else { 0 }
+}

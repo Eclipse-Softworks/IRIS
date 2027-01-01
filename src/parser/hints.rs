@@ -9,6 +9,8 @@ use crate::diagnostics::{Diagnostic, Edit, Fix};
 use crate::error::ParseError;
 use crate::parser::lexer::{Span, Spanned, Token};
 
+mod foreign;
+
 /// What the parser expects after a statement.
 pub(super) const END_OF_STATEMENT: &str = "a `;` or a new line";
 
@@ -154,6 +156,10 @@ fn improve_one(
                 .with_primary_span(span.start.0, span.end.0, None)
                 .with_help("the program starts in `def main() -> i64 { ... }`: put the statement there, or in a function it calls"),
         );
+    }
+
+    if let Some(diagnostic) = foreign::suggest(source, tokens, idx, &expected) {
+        return rich("E0005", diagnostic);
     }
 
     // `elif`: written just before the token the parser stopped at.

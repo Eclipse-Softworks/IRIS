@@ -1,0 +1,6 @@
+// expect: E0005 at 5:5
+// message: err("no")
+
+def main() -> i64 {
+    throw "no"; 0
+}

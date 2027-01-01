@@ -1,0 +1,7 @@
+// expect: E0005 at 6:7
+// message: shr(8, 1)
+// message: keeps the sign
+
+def main() -> i64 {
+    8 >>> 1
+}

@@ -1,0 +1,8 @@
+// expect: E0005 at 7:13
+// message: `to`
+// fix: 1 to f64
+// fix-compiles
+
+def main() -> i64 {
+    val x = f64(1); 0
+}

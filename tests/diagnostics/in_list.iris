@@ -1,0 +1,6 @@
+// expect: E0005 at 5:41
+// message: list_contains
+
+def main() -> i64 {
+    val items = [1, 2]; val x = 1; if x in items { 1 } else { 0 }
+}

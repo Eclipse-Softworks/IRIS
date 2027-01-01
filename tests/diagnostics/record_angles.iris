@@ -1,0 +1,7 @@
+// expect: E0005 at 6:12
+// message: square brackets
+// fix: Pair[A, B]
+// fix-compiles
+
+record Pair<A, B> { a: A, b: B }
+def main() -> i64 { 0 }

@@ -1,0 +1,7 @@
+// expect: E0005 at 6:14
+// message: `->`
+// fix: def f(x: i64) -> i64
+// fix-compiles
+
+def f(x: i64): i64 { x }
+def main() -> i64 { f(3) }

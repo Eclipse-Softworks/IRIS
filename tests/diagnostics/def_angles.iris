@@ -1,0 +1,7 @@
+// expect: E0005 at 6:7
+// message: square brackets
+// fix: id[T]
+// fix-compiles
+
+def id<T>(x: T) -> T { x }
+def main() -> i64 { id(0) }

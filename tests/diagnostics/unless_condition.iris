@@ -1,0 +1,8 @@
+// expect: E0005 at 7:22
+// message: if !
+// fix: if !done
+// fix-compiles
+
+def main() -> i64 {
+    val done = true; unless done { println(1) }; 0
+}
