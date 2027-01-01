@@ -413,3 +413,85 @@ fn a_reader_that_leaves_is_not_an_error() {
     assert!(!errors.contains("panicked"), "{errors}");
     assert!(!errors.contains("failed printing"), "{errors}");
 }
+
+/// Issue #52 requires process isolation, even though all tests in one file
+/// share an executable. A failing test prints its executable path so the
+/// check does not depend on machine speed or a particular compiler tool.
+#[test]
+fn one_test_binary_per_file_with_isolated_children() {
+    let dir = scratch("test_file");
+    let file = dir.join("suite.iris");
+    std::fs::write(
+        &file,
+        r#"
+var state: i64 = 0
+def main() -> i64 { 0 }
+def test_write() -> i64 { state = 9; 0 }
+def test_read() -> bool { state == 0 }
+def test_false() -> bool { false }
+def test_status() -> i32 { 7 to i32 }
+def test_args() -> i64 { assert(list_len(args()) == 1); main() }
+def test_panic() { assert(false, "stopped") }
+def test_exit() -> i64 { exit_code(17); 0 }
+def test_timeout() -> i64 { loop { }; 0 }
+def test_after() -> result<unit, str> { ok(()) }
+def test_after_error() -> result<unit, str> { err("broken") }
+def test_path_first() -> i64 { println("binary=" + args()[0]); 11 }
+def test_path_second() -> i64 { println("binary=" + args()[0]); 12 }
+"#,
+    )
+    .unwrap();
+    let run = |filter: &[&str]| {
+        iris()
+            .current_dir(&dir)
+            .env_remove("IRIS_PROGRAM_PATH")
+            .env("IRIS_NATIVE_TIMEOUT", "3")
+            .args(["test", "suite.iris", "--no-color"])
+            .args(filter)
+            .output()
+            .unwrap()
+    };
+    let out = run(&[]);
+    let report = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{report}");
+    for (name, expected) in [
+        ("write", "PASS"),
+        ("read", "PASS"),
+        ("args", "PASS"),
+        ("false", "returned false"),
+        ("status", "returned 7"),
+        ("panic", "PANIC"),
+        ("exit", "exited with 17"),
+        ("timeout", "timed out"),
+        ("after", "PASS"),
+        ("after_error", "FAIL"),
+    ] {
+        assert!(
+            report
+                .lines()
+                .any(|l| l.contains(&format!("test_{name} ")) && l.contains(expected)),
+            "{report}"
+        );
+    }
+    assert!(report.contains("error: broken"), "{report}");
+    let paths: Vec<_> = report
+        .lines()
+        .filter_map(|line| line.split_once("binary=").map(|(_, p)| p))
+        .collect();
+    assert_eq!(paths.len(), 2, "{report}");
+    assert_eq!(paths[0], paths[1], "{report}");
+    let exact = run(&["--exact", "test_after"]);
+    assert!(
+        exact.status.success() && text(&exact).contains("1 passed"),
+        "{}",
+        text(&exact)
+    );
+    let partial = run(&["--filter", "after"]);
+    assert_eq!(partial.status.code(), Some(1));
+    assert!(
+        text(&partial).contains("1 passed; 1 failed"),
+        "{}",
+        text(&partial)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

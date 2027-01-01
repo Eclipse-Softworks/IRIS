@@ -1248,8 +1248,8 @@ fn run_eval_binary(run_path: &Path) -> Result<std::process::Output, CodegenError
     // loaded machine a correct program can exceed a fixed budget and be reported
     // as a failure, which is a false negative rather than a real defect.
     let timeout_secs = native_timeout_secs();
-    let output = run_with_timeout(run_path, std::time::Duration::from_secs(timeout_secs)).map_err(
-        |failure| CodegenError::NativeRun {
+    let output = run_with_timeout(run_path, std::time::Duration::from_secs(timeout_secs), None)
+        .map_err(|failure| CodegenError::NativeRun {
             detail: match failure {
                 RunFailure::TooLong => format!(
                     "no result after {timeout_secs}s; raise IRIS_NATIVE_TIMEOUT if it needs longer"
@@ -1258,8 +1258,7 @@ fn run_eval_binary(run_path: &Path) -> Result<std::process::Output, CodegenError
             },
             stdout: String::new(),
             chosen: None,
-        },
-    )?;
+        })?;
     Ok(output)
 }
 
@@ -1545,6 +1544,7 @@ pub fn share_helper_folder(program: &mut std::process::Command) {
 fn run_with_timeout(
     bin: &std::path::Path,
     timeout: std::time::Duration,
+    test_index: Option<usize>,
 ) -> Result<std::process::Output, RunFailure> {
     let program_args = crate::program_args().unwrap_or_default();
     let mut cmd = std::process::Command::new(bin);
@@ -1553,6 +1553,9 @@ fn run_with_timeout(
         .env_remove("IRIS_ERROR_FILE")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    if let Some(index) = test_index {
+        cmd.arg(index.to_string());
+    }
     share_helper_folder(&mut cmd);
     let policy = crate::security::get_security_policy();
     if !policy.is_default_permissive() {
@@ -1617,39 +1620,43 @@ fn run_with_timeout(
     }
 }
 
-pub(crate) fn run_native_test_capture(
-    module: &IrModule,
-    entry_name: &str,
-    target: Option<&str>,
-) -> Result<std::process::Output, CodegenError> {
-    let link_libs: Vec<String> = module
-        .extern_fns
-        .iter()
-        .filter_map(|e| e.link_lib.clone())
-        .collect();
-    let bin_path = build_binary_impl(
-        crate::codegen::llvm_ir::emit_llvm_ir_for_test_entry_with_target(
-            module, entry_name, target,
-        )?,
-        &temp_eval_binary_path(),
-        target,
-        link_libs,
-    )?;
-    let run_path = runnable_path(&bin_path);
-    let _exe_guard = TempExeGuard(run_path.clone());
-    let timeout_secs = native_timeout_secs();
-    let output = run_with_timeout(&run_path, std::time::Duration::from_secs(timeout_secs)).map_err(
-        |failure| CodegenError::Unsupported {
-            backend: "native-test".into(),
-            detail: match failure {
+/// Keep the binary alive until every selected test has finished.
+pub(crate) struct NativeTests(TempExeGuard);
+
+impl NativeTests {
+    pub(crate) fn build(module: &IrModule, names: &[String]) -> Result<Self, CodegenError> {
+        let link_libs = module
+            .extern_fns
+            .iter()
+            .filter_map(|e| e.link_lib.clone())
+            .collect();
+        let bin = build_binary_impl(
+            crate::codegen::llvm_ir::emit_llvm_ir_for_tests(module, names, None)?,
+            &temp_eval_binary_path(),
+            None,
+            link_libs,
+        )?;
+        Ok(Self(TempExeGuard(runnable_path(&bin))))
+    }
+
+    pub(crate) fn run(&self, index: usize) -> Result<std::process::Output, CodegenError> {
+        let TempExeGuard(run_path) = &self.0;
+        let timeout_secs = native_timeout_secs();
+        let timeout = std::time::Duration::from_secs(timeout_secs);
+        run_with_timeout(run_path, timeout, Some(index)).map_err(|failure| {
+            let detail = match failure {
                 RunFailure::TooLong => format!(
-                    "native test timed out after {timeout_secs}s; raise IRIS_NATIVE_TIMEOUT to allow a longer test"
+                    "native test timed out after {timeout_secs}s; \
+                     raise IRIS_NATIVE_TIMEOUT to allow a longer test"
                 ),
                 RunFailure::System(e) => format!("the test could not be started: {e}"),
-            },
-        },
-    )?;
-    Ok(output)
+            };
+            CodegenError::Unsupported {
+                backend: "native-test".into(),
+                detail,
+            }
+        })
+    }
 }
 
 /// The absolute path to start a built program from. `canonicalize` gives a
@@ -2193,6 +2200,21 @@ fn build_binary_impl_with_options(
             continue;
         }
 
+        // A source build can lack current prebuilts. Reuse the three support
+        // objects just like the main runtime object. The source hash includes
+        // their headers. External BLAS headers are outside that hash.
+        let cached = if sanitize.is_none() && !use_blas {
+            let key = format!(
+                "runtime/{RUNTIME_SOURCES_HASH}/{obj_name}/{clang}/{target_args:?}/{msys2_inc:?}"
+            );
+            module_obj_cache_path(&key, &resolved_target, 2, false, None)
+        } else {
+            None
+        };
+        if take_cached_object(cached.as_deref(), &obj) {
+            support_objs.push(obj);
+            continue;
+        }
         let mut shim_cmd = Command::new(&clang);
         shim_cmd.args(&target_args);
         shim_cmd.args([
@@ -2254,6 +2276,7 @@ fn build_binary_impl_with_options(
                 ),
             });
         }
+        keep_object(&obj, cached.as_deref());
         support_objs.push(obj);
     }
 
