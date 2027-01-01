@@ -1,5 +1,6 @@
 """Pupil's trusted comment handler. GitHub owns queue state and merging."""
 import argparse
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from urllib.parse import quote, urlencode
+from zipfile import BadZipFile, ZipFile
 
 GATE = "Pupil gate"
 HELP = (
@@ -56,6 +58,7 @@ class Failure(Exception):
 
 
 def api(method, endpoint, body=None):
+    binary = endpoint.endswith("/zip")
     cmd = ["gh", "api", "--method", method, endpoint]
     if body is not None:
         cmd.extend(["--input", "-"])
@@ -63,12 +66,12 @@ def api(method, endpoint, body=None):
     for attempt in range(READ_ATTEMPTS if method == "GET" else 1, 0, -1):
         try:
             p = subprocess.run(cmd, input=json.dumps(body) if body is not None else None,
-                               capture_output=True, encoding="utf-8", timeout=40)
+                               capture_output=True, encoding=None if binary else "utf-8", timeout=40)
         except (OSError, subprocess.TimeoutExpired) as exc:
             if attempt > 1:
                 continue
             raise Failure("GitHub CLI unavailable or timed out. Check status before retrying.") from exc
-        status = re.search(r"HTTP (\d{3})", p.stderr)
+        status = re.search(r"HTTP (\d{3})", p.stderr.decode(errors="replace") if binary else p.stderr)
         if not p.returncode or attempt == 1 or (status and status[1] < "500"):
             break
         time.sleep(2)
@@ -76,6 +79,8 @@ def api(method, endpoint, body=None):
         raise Failure("GitHub did not answer. Check status before retrying.")
     if p.returncode:
         raise Failure(f"GitHub rejected the request (HTTP {status[1]}). Check permissions, queue settings and run age.")
+    if binary:
+        return p.stdout
     try:
         result = json.loads(p.stdout) if p.stdout.strip() else {}
     except ValueError as exc:
@@ -296,6 +301,41 @@ def explain(problems):
     return "\n".join(lines)
 
 
+def full_soak(repo, branch, scheduled, request):
+    """Verify the latest manual attempt from this branch, including its duration."""
+    root = f"repos/{repo}/actions"
+    query = urlencode({"event": "workflow_dispatch", "branch": branch, "per_page": 1})
+    try:
+        runs = request("GET", f"{root}/workflows/runtime-soak.yml/runs?{query}")["workflow_runs"]
+        if not runs:
+            return None
+        run = runs[0]
+        if (run["conclusion"] != "success" or run["head_branch"] != branch
+                or run["created_at"] <= scheduled["created_at"]):
+            return None
+
+        # A green smoke run can last only one millisecond. Check the reports
+        # from this run without extracting anything into the checkout.
+        artifacts = request("GET", f"{root}/runs/{int(run['id'])}/artifacts")["artifacts"]
+        required = {"runtime-soak-" + label for label in
+                    ("linux-x64", "linux-arm64", "windows-x64", "macos-arm64")}
+        for item in artifacts:
+            if (item["name"] not in required or item["expired"]
+                    or item["size_in_bytes"] > 1024 * 1024):
+                continue
+            data = request("GET", f"{root}/artifacts/{int(item['id'])}/zip")
+            with ZipFile(io.BytesIO(data)) as archive:
+                with archive.open("runtime-soak.json") as stream:
+                    report = json.loads(stream.read(65536))
+            if (report["commit"] == run["head_sha"] and report["passed"] is True
+                    and report["requested_ms"] == 7200000 and report["elapsed_ms"] >= 7200000):
+                required.remove(item["name"])
+        return None if required else run
+    except (Failure, BadZipFile, KeyError, TypeError, ValueError, OSError):
+        # Missing evidence must leave the original failure and job links visible.
+        return None
+
+
 def health(repo, request=api, now=None, branch=None):
     root = f"repos/{repo}"
     manual = branch is not None
@@ -332,7 +372,13 @@ def health(repo, request=api, now=None, branch=None):
         stale = (max_hours is not None and age > max_hours) or ((manual or workflow == "ci") and run["head_sha"] != head)
         lane.update(state=state, stale=stale, created=run["created_at"], sha=run["head_sha"],
                     url=f"https://github.com/{repo}/actions/runs/{int(run['id'])}")
-        if state != "success":
+        if not manual and workflow == "runtime-soak" and not stale and state in ("failure", "cancelled", "timed_out"):
+            recovery = full_soak(repo, branch, run, request)
+            if recovery:
+                lane.update(state="success", recovered_from=lane["url"], sha=recovery["head_sha"],
+                            created=recovery["created_at"],
+                            url=f"https://github.com/{repo}/actions/runs/{int(recovery['id'])}")
+        if lane["state"] != "success":
             lane["jobs"] = failed_jobs(repo, run["id"], request)
     ok = all(lane["state"] in ("success", "no tags run") and not lane.get("stale") for lane in lanes)
     return dict(repository=repo, branch=branch, sha=head, healthy=ok, lanes=lanes)
@@ -344,6 +390,8 @@ def health_markdown(report):
     for lane in report["lanes"]:
         label = f"[{lane['name']}]({lane['url']})" if "url" in lane else lane["name"]
         state = lane["state"] + (" · stale" if lane.get("stale") else "")
+        if "recovered_from" in lane:
+            state += f" (recovered from [scheduled run]({lane['recovered_from']}))"
         lines.append(f"| {label} | {state} | `{lane.get('sha', '-')[:12]}` |")
     for lane in report["lanes"]:
         if lane["jobs"]:
