@@ -1,0 +1,5 @@
+// expect: E0127 at 4:16
+
+def main() -> i64 {
+    val x = 1; when x { }
+}
