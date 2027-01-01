@@ -3,7 +3,6 @@
 //   IRIS_SOAK_DURATION_MS (default 1000), IRIS_SOAK_WIDTH (64),
 //   IRIS_SOAK_REPORT_MS (500)
 //   iris run examples/05_concurrency/runtime_soak.iris
-bring std.time
 
 def env_number(key: str, fallback: i64) -> i64 {
     return parse_i64(env_get(key)).unwrap_or(fallback)
@@ -30,14 +29,15 @@ def main() -> i64 {
     assert(width > 0 && width <= 100000)
     assert(report > 0)
 
-    val start = now_ms()
+    // Match the monotonic clock used by the external soak verifier.
+    val start = clock_us()
     var next_report = report
     var iterations = 0
     var checksum = 0
-    while elapsed_ms(start) < duration {
+    while clock_us() - start < duration * 1000 {
         checksum = batch(width)
         iterations = iterations + 1
-        val elapsed = elapsed_ms(start)
+        val elapsed = (clock_us() - start) / 1000
         if elapsed >= next_report {
             println(f"soak_ms={elapsed}, iterations={iterations}")
             next_report = next_report + report
