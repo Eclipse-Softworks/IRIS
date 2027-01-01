@@ -30,6 +30,14 @@ def evaluate(stdout, code, duration, elapsed):
                 samples=samples, error=error, passed=error is None)
 
 
+def soak_clock_ns():
+    # Match iris_clock_us in src/runtime/iris_runtime.c. On macOS Python's
+    # monotonic clock and CLOCK_MONOTONIC can advance at different rates.
+    if os.name == "posix":
+        return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    return time.monotonic_ns()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -44,7 +52,7 @@ def main():
                IRIS_SOAK_WIDTH="256", IRIS_SOAK_REPORT_MS=str(min(300000, max(1, args.duration//4))))
     log = folder/"runtime-soak.log"
     stderr = folder/"runtime-soak.stderr.log"
-    start = time.monotonic()
+    start = soak_clock_ns()
     with log.open("wb") as out, stderr.open("wb") as err:
         try:
             result = subprocess.run([str(args.binary.resolve())], env=env, stdin=subprocess.DEVNULL,
@@ -56,7 +64,7 @@ def main():
         except OSError as exc:
             code = 127
             err.write(str(exc).encode())
-    elapsed = round((time.monotonic()-start)*1000)
+    elapsed = round((soak_clock_ns() - start) / 1_000_000)
     stdout = log.read_text(encoding="utf8", errors="replace")
     print(stdout)
     report = evaluate(stdout, code, args.duration, elapsed)

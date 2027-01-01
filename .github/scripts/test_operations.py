@@ -4,16 +4,19 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
 import yaml
 
 from pupil import health, health_markdown
+import runtime_soak
 from runtime_soak import evaluate
 from release_inventory import collect, installer_table, TARGETS, INSTALLERS
 
@@ -155,6 +158,28 @@ class Monitoring(unittest.TestCase):
 
 
 class RuntimeSoak(unittest.TestCase):
+    def test_soak_verifier_uses_the_native_clock(self):
+        # Run 53185180813 on macOS. The child reached two hours while
+        # Python's monotonic clock measured 318 ms less on a different clock.
+        def finish(*args, stdout, **kwargs):
+            stdout.write(b"soak_ms=7200000, iterations=22180796046\nruntime soak: ok\n")
+            return subprocess.CompletedProcess(args, 0)
+
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(sys, "argv", ["soak", "binary", folder, "--duration", "7200000"]), \
+                patch.object(runtime_soak, "time") as clocks, \
+                patch.object(runtime_soak, "os", SimpleNamespace(name="posix", environ={})), \
+                patch.object(runtime_soak.subprocess, "run", finish):
+            clocks.monotonic.side_effect = [0, 7199.682]
+            clocks.clock_gettime_ns.side_effect = [0, 7200000000000]
+            runtime_soak.main()
+            report = json.loads((Path(folder) / "runtime-soak.json").read_text())
+            self.assertEqual(report["elapsed_ms"], 7200000)
+            self.assertTrue(report["passed"])
+            clocks.clock_gettime_ns.assert_called_with(clocks.CLOCK_MONOTONIC)
+            self.assertFalse(evaluate("soak_ms=7200000, iterations=1\nruntime soak: ok\n",
+                                      0, 7200000, 7199682)["passed"])
+
     def test_progress_and_completion_are_required(self):
         line = "soak_ms=250, iterations=123\n"
         ok = "runtime soak: ok\n"
