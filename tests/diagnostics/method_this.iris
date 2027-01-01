@@ -1,0 +1,8 @@
+// expect: E0100 at 7:35
+// message: this
+// fix: self.x
+// fix-compiles
+
+record P { x: i64 }
+impl P { def twice(self) -> i64 { this.x * 2 } }
+def main() -> i64 { 0 }

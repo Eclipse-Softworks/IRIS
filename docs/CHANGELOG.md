@@ -8,6 +8,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/) conventions
 
 ## [Unreleased]
 
+- In an `impl`, an unknown `this` or a bare field name now points to `self` or `self.field`. A method missing its receiver gets an explanation.
 - The compiler suggests `[1, 2]` for `vec![1, 2]` and `list<i64>` for `i64[]`.
 - Parser errors now show IRIS spellings for common loop, conditional, binding, type, conversion and operator mistakes. Suggested edits preserve surrounding code.
 - **`i--` is now an error (E0005).** When the next line began with `i`, IRIS read both lines as `i - (-i)` and doubled the value. Write `i = i - 1` to decrement it. To subtract a negative value, separate the signs as in `a - -b`.

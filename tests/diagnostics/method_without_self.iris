@@ -1,0 +1,6 @@
+// expect: E0100 at 5:31
+// message: self
+
+record P { x: i64 }
+impl P { def twice() -> i64 { x * 2 } }
+def main() -> i64 { 0 }
