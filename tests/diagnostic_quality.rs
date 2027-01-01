@@ -6,6 +6,7 @@
 //! // expect: E0109 at 6:13      code and primary location
 //! // message: takes 2 arguments substring of the message
 //! // fix: <text>                a fix is offered; the fixed source contains <text>
+//! // no-fix                  no automatic edit is safe here
 //! // fix-compiles               and that fixed source compiles
 //! // expect: ok                 the program compiles
 //! ```
@@ -33,6 +34,7 @@ struct Expect {
     messages: Vec<String>,
     fix: Option<String>,
     fix_compiles: bool,
+    no_fix: bool,
 }
 
 fn expectations(source: &str) -> Expect {
@@ -55,6 +57,8 @@ fn expectations(source: &str) -> Expect {
             e.messages.push(v.trim().to_string());
         } else if let Some(v) = rest.strip_prefix("fix: ") {
             e.fix = Some(v.trim().to_string());
+        } else if rest.trim() == "no-fix" {
+            e.no_fix = true;
         } else if rest.trim() == "fix-compiles" {
             e.fix_compiles = true;
         }
@@ -230,6 +234,9 @@ fn check(path: &Path, scratch: &Path) -> Outcome {
         })
     });
     if let Some(edits) = &fix {
+        if expect.no_fix {
+            o.problems.push("unexpected automatic edit".into());
+        }
         o.fixed = true;
         let fixed = apply(&source, edits);
         if let Some(want) = &expect.fix {

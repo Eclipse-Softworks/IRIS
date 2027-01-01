@@ -277,57 +277,40 @@ fn improve_one(
         }
     }
 
-    // `vec![1, 2]`: Rust's vec macro; IRIS writes list literals as `[1, 2]`.
-    if matches!(tok, Token::Bang) && !tokens[idx].newline_before {
-        if let Some(p) = prev(1) {
-            if matches!(&p.node, Token::Ident(w) if w == "vec") {
-                if let Some(next) = tokens.get(idx + 1) {
-                    if matches!(next.node, Token::LBracket) && !next.newline_before {
-                        return rich(
-                            "E0005",
-                            Diagnostic::error(
-                                "IRIS writes list literals as `[...]`, not `vec![...]`",
-                            )
-                            .with_primary_span(p.span.start.0, span.end.0, None)
-                            .with_fix(Fix::replace(
-                                "use `[...]`",
-                                p.span.start.0,
-                                next.span.start.0,
-                                "",
-                            )),
-                        );
-                    }
+    if let (Some(name), Token::Bang, Some(open)) = (prev(1), tok, tokens.get(idx + 1)) {
+        if matches!(&name.node, Token::Ident(w) if w == "vec")
+            && !tokens[idx].newline_before
+            && !open.newline_before
+            && matches!(open.node, Token::LBracket)
+        {
+            let mut diag =
+                Diagnostic::error("IRIS writes list literals as `[...]`, without `vec!`")
+                    .with_primary_span(name.span.start.0, span.end.0, None);
+            // Rust's repeat form has no corresponding literal. Only offer an
+            // edit for a complete bracketed list, and keep intervening comments.
+            if let Some(end) = super::parse::skip_balanced_tokens(
+                tokens,
+                idx + 1,
+                &Token::LBracket,
+                &Token::RBracket,
+            ) {
+                if !tokens[idx + 2..end]
+                    .iter()
+                    .any(|t| matches!(t.node, Token::Semi))
+                {
+                    diag = diag.with_fix(Fix {
+                        message: "use `[...]`".into(),
+                        edits: [name.span, span]
+                            .map(|s| Edit {
+                                start: s.start.0,
+                                end: s.end.0,
+                                replacement: String::new(),
+                            })
+                            .into(),
+                    });
                 }
             }
-        }
-    }
-
-    // `i64[]`: Java/C#-style array type; IRIS writes `list<i64>`.
-    if matches!(tok, Token::LBracket)
-        && !tokens[idx].newline_before
-        && tokens
-            .get(idx + 1)
-            .is_some_and(|next| matches!(next.node, Token::RBracket) && !next.newline_before)
-        && matches!(
-            expected.as_str(),
-            "'='" | "')'" | "','" | "'{'" | "'}'" | END_OF_STATEMENT
-        )
-    {
-        if let Some(ty_span) = type_span_before(tokens, idx) {
-            let elem = &source[ty_span.start.0 as usize..ty_span.end.0 as usize];
-            let replacement = format!("list<{elem}>");
-            let end = tokens[idx + 1].span.end.0;
-            return rich(
-                "E0005",
-                Diagnostic::error(format!("IRIS writes `{elem}[]` as `{replacement}`"))
-                    .with_primary_span(ty_span.start.0, end, None)
-                    .with_fix(Fix::replace(
-                        format!("use `{replacement}`"),
-                        ty_span.start.0,
-                        end,
-                        replacement,
-                    )),
-            );
+            return rich("E0005", diag);
         }
     }
 
@@ -416,46 +399,28 @@ fn starts_statement(tok: &Token) -> bool {
     )
 }
 
-/// Span of the type immediately before `idx` (e.g. `i64`, `Point`, `list<i64>`).
-fn type_span_before(tokens: &[Spanned<Token>], idx: usize) -> Option<Span> {
-    let last = idx.checked_sub(1)?;
-    let end = tokens[last].span;
-    match &tokens[last].node {
-        Token::I64
-        | Token::I32
-        | Token::F64
-        | Token::F32
-        | Token::Bool
-        | Token::I8
-        | Token::U8
-        | Token::U32
-        | Token::U64
-        | Token::Usize
-        | Token::Str
-        | Token::Ident(_) => Some(end),
-        Token::RAngle => {
-            let mut depth = 0i32;
-            for i in (0..=last).rev() {
-                match tokens[i].node {
-                    Token::RAngle => depth += 1,
-                    Token::LAngle => {
-                        depth -= 1;
-                        if depth == 0 {
-                            let start = i
-                                .checked_sub(1)
-                                .filter(|&j| matches!(tokens[j].node, Token::Ident(_)))
-                                .map(|j| tokens[j].span)
-                                .unwrap_or(tokens[i].span);
-                            return Some(start.merge(end));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+/// The parser supplies the entire element type, including paths and tensor dimensions.
+pub(super) fn brackets_list_type(element: Span, brackets: Span) -> ParseError {
+    rich(
+        "E0005",
+        Diagnostic::error("IRIS writes a list type as `list<T>` instead of `T[]`")
+            .with_primary_span(element.start.0, brackets.end.0, None)
+            .with_fix(Fix {
+                message: "wrap the element type in `list<...>`".into(),
+                edits: vec![
+                    Edit {
+                        start: element.start.0,
+                        end: element.start.0,
+                        replacement: "list<".into(),
+                    },
+                    Edit {
+                        start: brackets.start.0,
+                        end: brackets.end.0,
+                        replacement: ">".into(),
+                    },
+                ],
+            }),
+    )
 }
 
 fn line_of(source: &str, byte: u32) -> usize {
