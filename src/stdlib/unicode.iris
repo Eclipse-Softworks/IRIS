@@ -96,7 +96,8 @@ pub def is_whitespace(c: i64) -> bool {
     false
 }
 
-// Check if codepoint is a letter (ASCII + Latin-1 supplement ranges).
+// Check if codepoint is a letter (ASCII, Latin-1 supplement, Greek and
+// Cyrillic ranges).
 pub def is_letter(c: i64) -> bool {
     if is_ascii_letter(c) { return true };
     if c >= 192 {
@@ -108,6 +109,11 @@ pub def is_letter(c: i64) -> bool {
     if c >= 248 {
         if c <= 255 { return true };
     };
+    // Greek capitals U+0391-03A9 (U+03A2 is unassigned), small U+03B1-03C9.
+    if c >= 913 && c <= 937 && c != 930 { return true };
+    if c >= 945 && c <= 969 { return true };
+    // Cyrillic capitals U+0400-042F, small U+0430-045F.
+    if c >= 1024 && c <= 1119 { return true };
     false
 }
 
@@ -146,8 +152,10 @@ pub def word_count(s: str) -> i64 {
 }
 
 // General category (UnicodeData.txt) for the ranges this module knows:
-// C0/C1 controls (Cc), space and no-break space (Zs), ASCII and Latin-1
-// letters (Lu/Ll), and the digits `is_digit` accepts (Nd). Anything else is
+// C0/C1 controls (Cc), space and no-break space (Zs), ASCII, Latin-1, Greek
+// and Cyrillic letters (Lu/Ll), the digits `is_digit` accepts (Nd), ASCII
+// punctuation and symbols, the currency signs $ ¢ £ ¤ ¥ €, and common
+// general punctuation (dashes, quotation marks, ellipsis). Anything else is
 // reported as "Cn" (unassigned), which is wrong for most other characters.
 pub def category(c: i64) -> str {
     if c < 32 || (c >= 127 && c <= 159) { return "Cc" };
@@ -155,5 +163,17 @@ pub def category(c: i64) -> str {
     if is_digit(c) { return "Nd" };
     if (c >= 65 && c <= 90) || (c >= 192 && c <= 214) || (c >= 216 && c <= 222) { return "Lu" };
     if (c >= 97 && c <= 122) || (c >= 223 && c <= 246) || (c >= 248 && c <= 255) { return "Ll" };
+    if (c >= 913 && c <= 937 && c != 930) || (c >= 1024 && c <= 1071) { return "Lu" };
+    if (c >= 945 && c <= 969) || (c >= 1072 && c <= 1119) { return "Ll" };
+    if c == 36 || (c >= 162 && c <= 165) || c == 8364 { return "Sc" };
+    if c == 43 || (c >= 60 && c <= 62) || c == 124 || c == 126 { return "Sm" };
+    if c == 94 || c == 96 { return "Sk" };
+    if c == 95 { return "Pc" };
+    if c == 45 || c == 8211 || c == 8212 { return "Pd" };
+    if c == 40 || c == 91 || c == 123 { return "Ps" };
+    if c == 41 || c == 93 || c == 125 { return "Pe" };
+    if c == 8216 || c == 8220 { return "Pi" };
+    if c == 8217 || c == 8221 { return "Pf" };
+    if c == 33 || c == 34 || c == 35 || c == 37 || c == 38 || c == 39 || c == 42 || c == 44 || c == 46 || c == 47 || c == 58 || c == 59 || c == 63 || c == 64 || c == 92 || c == 8230 { return "Po" };
     "Cn"
 }
