@@ -399,6 +399,8 @@ struct Checker<'a> {
     /// The current function's full (mangled) name: what decides which
     /// definitions its bare names can reach (#199).
     fn_full: String,
+    /// The enclosing impl, including associated functions without a receiver.
+    impl_target: Option<String>,
     type_params: HashSet<String>,
     /// Every expression and its type, solved when the program is done:
     /// what lowering asks for (`TypeckReport::hints`).
@@ -453,6 +455,7 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
         fn_name: String::new(),
         fn_module: None,
         fn_full: String::new(),
+        impl_target: None,
         type_params: HashSet::new(),
         recorded: Vec::new(),
         literal_params: Vec::new(),
@@ -533,10 +536,12 @@ pub(crate) fn check(hir: &crate::hir::HirModule<'_>, reg: &Registries) -> Typeck
     for imp in &ast.impls {
         c.errors
             .extend(super::impls::judge(imp, &ast.traits, reg.module));
+        c.impl_target = Some(imp.type_name.clone());
         for m in &imp.methods {
             c.check_function(&with_self_typed(m, imp), &imp.file);
         }
     }
+    c.impl_target = None;
     c.report_lost_writes();
     // So are the defaults of parameters: `x: i64 = "a"` was never checked,
     // and `f()` gave the text.
@@ -2109,6 +2114,38 @@ impl<'a> Checker<'a> {
     fn unknown_name(&self, name: &str, span: Span, call: Option<(Span, &[AstExpr])>) -> Diagnostic {
         let mut diag = Diagnostic::error(format!("cannot find `{name}` in this scope"))
             .with_primary_span(span.start.0, span.end.0, Some("not found".into()));
+
+        if let (None, Some(owner)) = (call, self.impl_target.as_deref()) {
+            let field = self
+                .reg
+                .module
+                .struct_def(owner)
+                .is_some_and(|fields| fields.iter().any(|(n, _)| n == name));
+            if field || name == "this" {
+                let replacement = if field {
+                    format!("self.{name}")
+                } else {
+                    "self".to_owned()
+                };
+                let message = if self.local("self").is_some() {
+                    format!("cannot find `{name}` in this scope, did you mean `{replacement}`?")
+                } else {
+                    format!("using `{replacement}` for `{name}` needs a `self` parameter in this method")
+                };
+                let mut diagnostic = Diagnostic::error(message)
+                    .with_primary_span(span.start.0, span.end.0, None)
+                    .with_code("E0100");
+                if self.local("self").is_some() {
+                    diagnostic = diagnostic.with_fix(Fix::replace(
+                        format!("use `{replacement}`"),
+                        span.start.0,
+                        span.end.0,
+                        replacement,
+                    ));
+                }
+                return diagnostic;
+            }
+        }
 
         // `range(n)` and `range(a, b)` are `0..n` and `a..b`.
         if let (Some((call_span, args)), "range") = (call, name) {

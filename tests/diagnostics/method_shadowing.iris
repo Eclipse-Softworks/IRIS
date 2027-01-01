@@ -1,0 +1,8 @@
+// expect: ok
+
+record P { x: i64 }
+impl P {
+    def twice(self, x: i64) -> i64 { x * 2 }
+    def other(self, this: i64) -> i64 { this + self.x }
+}
+def main() -> i64 { 0 }
