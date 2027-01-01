@@ -967,52 +967,97 @@ pub(crate) fn emit_llvm_ir_for_harness(
     Ok(base)
 }
 
-pub(crate) fn emit_llvm_ir_for_test_entry_with_target(
+/// One binary per test file. The runner supplies a decimal index as the final
+/// argument and starts a separate process for every test. Remove the index
+/// before initialising the runtime so even global initialisers see normal args.
+pub(crate) fn emit_llvm_ir_for_tests(
     module: &IrModule,
-    entry_name: &str,
+    names: &[String],
     target: Option<&str>,
 ) -> Result<String, CodegenError> {
-    let mut base = emit_llvm_ir_impl(module, None, target)?;
-    let status = crate::pass::derive_ops::status_name(entry_name);
-    let entry_fn = module
-        .function_by_name(&status)
-        .or_else(|| {
-            (module.functions().iter()).find(|f| f.name == entry_name && f.params.is_empty())
-        })
-        .ok_or_else(|| CodegenError::Unsupported {
-            backend: "llvm".into(),
-            detail: format!(
-                "cannot build native test wrapper: zero-argument function '{}' not found",
-                entry_name
-            ),
-        })?;
+    let mut ir = emit_llvm_ir_impl(module, None, target)?;
+    preserve_source_main_for_wrapper(module, "", &mut ir);
+    let (init, finish) = state_calls(module);
 
-    preserve_source_main_for_wrapper(module, &entry_fn.name, &mut base);
-    let test_entry = fresh_wrapper_symbol(module, "__iris_test_entry");
-    rename_emitted_function(&mut base, &entry_fn.name, &test_entry);
-
-    let (state_ctor_call, state_dtor_call) = state_calls(module);
-    let ret_llvm = llvm_type_complete(&entry_fn.return_ty).unwrap_or_else(|_| "void".to_owned());
-    let wrapper = match ret_llvm.as_str() {
-        "void" => {
-            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  call void @{test_entry}()\n{state_dtor_call}  ret i32 0\n}}\n")
+    // Decode locally to avoid introducing a dependency on a libc symbol
+    // that the source program may itself declare with another signature.
+    ir.push_str(
+        r#"
+define i32 @main(i32 %argc, ptr %argv) {
+entry:
+  %present = icmp sgt i32 %argc, 1
+  br i1 %present, label %read, label %invalid
+read:
+  %count = sub i32 %argc, 1
+  %slot = getelementptr ptr, ptr %argv, i32 %count
+  %arg = load ptr, ptr %slot
+  store ptr null, ptr %slot
+  br label %parse
+parse:
+  %p = phi ptr [ %arg, %read ], [ %next, %digit ]
+  %index = phi i32 [ 0, %read ], [ %sum, %digit ]
+  %ch = load i8, ptr %p
+  %end = icmp eq i8 %ch, 0
+  br i1 %end, label %dispatch, label %digit
+digit:
+  %value = sub i8 %ch, 48
+  %valid = icmp ult i8 %value, 10
+  %n = zext i8 %value to i32
+  %scaled = mul i32 %index, 10
+  %sum = add i32 %scaled, %n
+  %next = getelementptr i8, ptr %p, i32 1
+  br i1 %valid, label %parse, label %invalid
+invalid:
+  ret i32 2
+dispatch:
+  call void @iris_set_argv(i32 %count, ptr %argv)
+"#,
+    );
+    writeln!(ir, "{init}  switch i32 %index, label %invalid [")?;
+    for i in 0..names.len() {
+        writeln!(ir, "    i32 {i}, label %test{i}")?;
+    }
+    writeln!(ir, "  ]")?;
+    for (i, name) in names.iter().enumerate() {
+        let status = crate::pass::derive_ops::status_name(name);
+        let f = module
+            .function_by_name(&status)
+            .or_else(|| module.function_by_name(name))
+            .filter(|f| f.params.is_empty())
+            .ok_or_else(|| CodegenError::Unsupported {
+                backend: "llvm".into(),
+                detail: format!(
+                    "cannot build native test wrapper: zero-argument function '{name}' not found"
+                ),
+            })?;
+        let ty = llvm_type_complete(&f.return_ty)?;
+        writeln!(ir, "test{i}:")?;
+        if ty == "void" {
+            writeln!(ir, "  call void @{}()\n{finish}  ret i32 0", f.name)?;
+            continue;
         }
-        "i1" => {
-            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call i1 @{test_entry}()\n{state_dtor_call}  br i1 %test_ret, label %pass, label %fail\npass:\n  ret i32 0\nfail:\n  %test_ret_i32 = zext i1 %test_ret to i32\n  call void @iris_print_bool(i32 %test_ret_i32)\n  ret i32 1\n}}\n")
+        writeln!(ir, "  %ret{i} = call {ty} @{}()", f.name)?;
+        ir.push_str(finish);
+        match ty.as_str() {
+            "i1" => {
+                writeln!(ir, "  br i1 %ret{i}, label %pass, label %fail{i}\nfail{i}:")?;
+                writeln!(ir, "  call void @iris_print_bool(i32 0)")?;
+            }
+            "i32" | "i64" => {
+                writeln!(ir, "  %ok{i} = icmp eq {ty} %ret{i}, 0")?;
+                writeln!(ir, "  br i1 %ok{i}, label %pass, label %fail{i}\nfail{i}:")?;
+                writeln!(ir, "  call void @iris_print_{ty}({ty} %ret{i})")?;
+            }
+            _ => {
+                writeln!(ir, "  ret i32 2")?;
+                continue;
+            }
         }
-        "i64" => {
-            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call i64 @{test_entry}()\n{state_dtor_call}  %test_ok = icmp eq i64 %test_ret, 0\n  br i1 %test_ok, label %pass, label %fail\npass:\n  ret i32 0\nfail:\n  call void @iris_print_i64(i64 %test_ret)\n  ret i32 1\n}}\n")
-        }
-        "i32" => {
-            format!("\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call i32 @{test_entry}()\n{state_dtor_call}  %test_ok = icmp eq i32 %test_ret, 0\n  br i1 %test_ok, label %pass, label %fail\npass:\n  ret i32 0\nfail:\n  call void @iris_print_i32(i32 %test_ret)\n  ret i32 1\n}}\n")
-        }
-        _ => format!(
-            "\ndefine i32 @main(i32 %argc, ptr %argv) {{\nentry:\n  call void @iris_set_argv(i32 %argc, ptr %argv)\n{state_ctor_call}  %test_ret = call {ret_llvm} @{test_entry}()\n{state_dtor_call}  ret i32 2\n}}\n",
-        ),
-    };
-    base.push_str(&wrapper);
+        writeln!(ir, "  ret i32 1")?;
+    }
+    ir.push_str("pass:\n  ret i32 0\n}\n");
     Ok(embed_security_policy_in_ir(
-        base,
+        namespace_user_symbols(module, &ir),
         &crate::security::get_security_policy(),
     ))
 }

@@ -10,6 +10,7 @@
 //! Usage:
 //!   `iris test [file.iris] [--filter <substr> | --exact <name>] [--no-color]`
 
+use crate::codegen::build::NativeTests;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -63,9 +64,9 @@ enum Outcome {
 
 // ── Run a single test function ────────────────────────────────────────────────
 
-fn run_one(module: &crate::ir::module::IrModule, fn_name: &str) -> Outcome {
+fn run_one(program: &NativeTests, index: usize) -> Outcome {
     let t0 = Instant::now();
-    let result = crate::codegen::build::run_native_test_capture(module, fn_name, None);
+    let result = program.run(index);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     match result {
@@ -228,7 +229,9 @@ mod tests {
     #[test]
     fn native_test_wrapper_passes_zero_return() {
         let module = crate::compile_to_module("def test_ok() -> i64 { 0 }", "test_mod").unwrap();
-        let output = crate::codegen::build::run_native_test_capture(&module, "test_ok", None)
+        let output = NativeTests::build(&module, &["test_ok".into()])
+            .unwrap()
+            .run(0)
             .expect("native test wrapper should run");
         if !output.status.success() {
             panic!(
@@ -247,7 +250,9 @@ mod tests {
             def main() -> i64 { return test_ok() }
         "#;
         let module = crate::compile_to_module(source, "test_mod").unwrap();
-        let output = crate::codegen::build::run_native_test_capture(&module, "test_ok", None)
+        let output = NativeTests::build(&module, &["test_ok".into()])
+            .unwrap()
+            .run(0)
             .expect("native test wrapper should preserve the source main");
         assert!(
             output.status.success(),
@@ -260,7 +265,9 @@ mod tests {
     #[test]
     fn native_test_wrapper_reports_nonzero_return() {
         let module = crate::compile_to_module("def test_fail() -> i64 { 7 }", "test_mod").unwrap();
-        let output = crate::codegen::build::run_native_test_capture(&module, "test_fail", None)
+        let output = NativeTests::build(&module, &["test_fail".into()])
+            .unwrap()
+            .run(0)
             .expect("native test wrapper should run");
         assert!(!output.status.success(), "expected failing status");
         assert_eq!(normalized_output(&output.stdout), "7");
@@ -392,9 +399,18 @@ fn test_file(path: &Path, filter: Option<TestFilter<'_>>) -> Result<FileResult, 
             results.push((f.name.clone(), outcome));
         }
     }
-    for name in test_fns {
-        let outcome = run_one(&module, &name);
-        results.push((name, outcome));
+    if !test_fns.is_empty() {
+        let program = NativeTests::build(&module, &test_fns);
+        for (index, name) in test_fns.into_iter().enumerate() {
+            let outcome = match &program {
+                Ok(program) => run_one(program, index),
+                Err(error) => Outcome::Fail {
+                    reason: error.to_string(),
+                    elapsed_ms: 0.0,
+                },
+            };
+            results.push((name, outcome));
+        }
     }
 
     Ok(FileResult {
