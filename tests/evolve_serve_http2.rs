@@ -18,7 +18,7 @@ use iris::evolution::http2::{encode_literal_header, encode_str, write_frame, H2_
 use iris::evolution::manifest::ProgramManifest;
 use iris::evolution::program::Scenario;
 use iris::evolution::serve::{serve, ServeConfig, ServeOptions};
-use iris::evolution::tls::{ensure_crypto_provider, TlsServerConfig};
+use iris::evolution::tls::{crypto_provider, ensure_crypto_provider, TlsServerConfig};
 use iris::evolution::{compile_candidate_file, TrustedConstitution};
 
 struct TempDir(PathBuf);
@@ -332,7 +332,9 @@ fn evolve_serve_supports_native_http2_mtls_alpn_and_h2c_multiplexed_streams() {
             .map(|r| r.unwrap())
             .collect();
     let cli_key = PrivateKeyDer::from_pem_slice(cli_key.as_bytes()).unwrap();
-    let mut client_cfg = ClientConfig::builder()
+    let mut client_cfg = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_client_auth_cert(cli_certs, cli_key)
         .unwrap();

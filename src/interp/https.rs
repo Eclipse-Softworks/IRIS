@@ -23,7 +23,6 @@ fn config() -> Option<Arc<ClientConfig>> {
     static CONFIG: OnceLock<Option<Arc<ClientConfig>>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
             let mut roots = RootCertStore::empty();
             // A store holds some certificates rustls cannot use (old
             // formats, unsupported keys): those are skipped, not fatal.
@@ -31,10 +30,12 @@ fn config() -> Option<Arc<ClientConfig>> {
             if roots.is_empty() {
                 return None;
             }
+            let builder =
+                ClientConfig::builder_with_provider(crate::evolution::tls::crypto_provider())
+                    .with_safe_default_protocol_versions()
+                    .ok()?;
             Some(Arc::new(
-                ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
+                builder.with_root_certificates(roots).with_no_client_auth(),
             ))
         })
         .clone()

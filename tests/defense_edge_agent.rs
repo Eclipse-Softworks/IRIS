@@ -31,7 +31,7 @@ use iris::evolution::constitution::CompiledConstitution;
 use iris::evolution::manifest::ProgramManifest;
 use iris::evolution::program::Scenario;
 use iris::evolution::serve::{serve, LiveWatchdogConfig, ServeConfig, ServeOptions};
-use iris::evolution::tls::{ensure_crypto_provider, TlsServerConfig};
+use iris::evolution::tls::{crypto_provider, ensure_crypto_provider, TlsServerConfig};
 use iris::evolution::{compile_candidate_file, sha256_hex, TrustedConstitution};
 use iris::sandbox::{NativeSandbox, ResourceLimits};
 
@@ -116,7 +116,9 @@ fn build_mtls_client(pki: &TestPki) -> Arc<ClientConfig> {
             .collect();
     let key = PrivateKeyDer::from_pem_slice(pki.client_key_pem.as_bytes()).unwrap();
     Arc::new(
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_client_auth_cert(certs, key)
             .unwrap(),

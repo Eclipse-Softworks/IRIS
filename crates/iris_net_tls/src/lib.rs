@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
@@ -20,11 +21,39 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 
+/// The `ring` crypto provider, made once and given to every configuration.
+/// rustls 0.23.48 deprecated it because `ring` has no post-quantum key exchange;
+/// this crate keeps `ring`, which builds without a C toolchain, until IRIS moves
+/// to `aws-lc-rs`. This is the one place that names it.
+fn provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| {
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            Arc::new(provider)
+        })
+        .clone()
+}
+
 fn ensure_crypto() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = CryptoProvider::install_default((*provider()).clone());
     });
+}
+
+/// Configurations with the provider and rustls's default versions.
+fn server_builder() -> Option<rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier>> {
+    ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .ok()
+}
+
+fn client_builder() -> Option<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>> {
+    ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .ok()
 }
 
 struct ListenerEntry {
@@ -128,10 +157,10 @@ pub unsafe extern "C" fn iris_net_tls_listen(
     };
     let ca_text = cstr(client_ca_pem);
     let config = if ca_text.trim().is_empty() {
-        let Ok(cfg) = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-        else {
+        let Some(b) = server_builder() else {
+            return -1;
+        };
+        let Ok(cfg) = b.with_no_client_auth().with_single_cert(certs, key) else {
             return -1;
         };
         cfg
@@ -145,10 +174,15 @@ pub unsafe extern "C" fn iris_net_tls_listen(
                 return -1;
             }
         }
-        let Ok(verifier) = WebPkiClientVerifier::builder(Arc::new(roots)).build() else {
+        let Ok(verifier) =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider()).build()
+        else {
             return -1;
         };
-        let Ok(cfg) = ServerConfig::builder()
+        let Some(b) = server_builder() else {
+            return -1;
+        };
+        let Ok(cfg) = b
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
         else {
@@ -275,7 +309,10 @@ pub unsafe extern "C" fn iris_net_tls_connect(
             return -1;
         }
     }
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let Some(builder) = client_builder() else {
+        return -1;
+    };
+    let builder = builder.with_root_certificates(roots);
     let cc_text = cstr(client_cert_pem);
     let ck_text = cstr(client_key_pem);
     let cfg = if !cc_text.trim().is_empty() && !ck_text.trim().is_empty() {
