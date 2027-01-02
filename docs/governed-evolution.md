@@ -53,13 +53,13 @@ and says how well they went.
 // Tasks: triple a number that nobody saw before.
 record World { asked: i64, off: f64, done: bool }
 
-def begin(seed: i64) -> World { World { asked: seed % 601 - 300, off: 0.0, done: false } }
-def observe(w: World) -> i64 { w.asked }
+def begin(seed: i64) -> World { return World { asked: seed % 601 - 300, off: 0.0, done: false } }
+def observe(w: World) -> i64 { return w.asked }
 def advance(w: World, answer: i64) -> World {
-    World { asked: w.asked, off: abs((answer - 3 * w.asked) to f64), done: true }
+    return World { asked: w.asked, off: abs((answer - 3 * w.asked) to f64), done: true }
 }
-def done(w: World) -> bool { w.done }
-def cost(w: World) -> f64 { w.off }
+def done(w: World) -> bool { return w.done }
+def cost(w: World) -> f64 { return w.off }
 ```
 
 ```text

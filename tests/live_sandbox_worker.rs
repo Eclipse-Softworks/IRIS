@@ -341,7 +341,13 @@ def test_transaction_rollback() -> i64 effect alloc, transaction, throw {
     let (ready, addr_rx) = std::sync::mpsc::channel();
     let server =
         std::thread::spawn(move || serve(config, audit, move |a| ready.send(a).unwrap(), |_| {}));
-    let addr = addr_rx.recv().unwrap();
+    // If the server ends before it is ready, say why instead of only that it ended.
+    let Ok(addr) = addr_rx.recv() else {
+        panic!(
+            "the server ended before it was ready: {:?}",
+            server.join().map(|r| r.map(|_| ()))
+        );
+    };
 
     // Health confirms live_sandbox: true
     let (st, _, body) = http_req(addr, "GET", "/health", "application/json", b"");

@@ -293,7 +293,7 @@ def shapes() -> list<i64> effect alloc, throw {
     val means = tensor_mean_axis(a, 0, true)                              // 1 x 3
     val centred = tensor_zip(a, means, |x: f64, m: f64| x - m)            // 2 x 3
     val product = tensor_matmul(centred, tensor_permute(centred, [1, 0])) // 2 x 2
-    product.1                                                             // the shape: [2, 2]
+    return product.1                                                      // the shape: [2, 2]
 }
 ```
 
@@ -643,7 +643,7 @@ def remember() -> result<str, str> effect fs, alloc, throw {
     kv_put(&mut store, "note", "any text,\nover two lines")?
     val count = kv_count(store)
     kv_put(&mut store, "count", to_str(count))?
-    when kv_lookup(store, "note") { some(text) => ok(text), none => err("gone") }
+    return when kv_lookup(store, "note") { some(text) => ok(text), none => err("gone") }
 }
 ```
 
@@ -709,7 +709,7 @@ def models(x: list<f64>, y: list<f64>) -> f64 effect alloc, random, fs, throw {
     val found = cma_search(|v: list<f64>| (v[0] - 3.0) * (v[0] - 3.0) + v[1] * v[1], [0.0, 1.0], 0.5, 2000)
     println(to_str(found.best) + " gives " + to_str(found.value))
 
-    trees_predict(again, [0.5, 0.5])[0]
+    return trees_predict(again, [0.5, 0.5])[0]
 }
 ```
 
@@ -762,7 +762,7 @@ def curve() -> f64 effect alloc, random, fs, throw {
     val loss = net_fit(&mut net, &mut opt, X, Y, 200, 16)        // 200 rounds, 16 rows at a time
     assert(unwrap(net_save(net, "curve.net")))
     println("loss " + to_str(loss))
-    net_predict(unwrap(net_load("curve.net")), [1.5])[0]
+    return net_predict(unwrap(net_load("curve.net")), [1.5])[0]
 }
 ```
 
@@ -1006,7 +1006,7 @@ def corridor() -> f64 effect alloc, random, throw {
             if won { break }
         }
     }
-    dqn_values(agent, [3.0])[1]                                    // 0.86 after seed(1); 1 is right
+    return dqn_values(agent, [3.0])[1]                             // 0.86 after seed(1); 1 is right
 }
 ```
 
@@ -1083,7 +1083,7 @@ def look_ahead(m: Pomdp) -> i64 effect alloc, random, throw {
     val learned = pomdp_learn_episode(next.model.clone(), [0, 1, 1], [0, 1], 1.0)
     val better = pomdp_evidence(learned, [0, 1, 1], [0, 1]) > pomdp_evidence(next.model, [0, 1, 1], [0, 1])
     println(to_str(better))
-    decision.action
+    return decision.action
 }
 ```
 
@@ -1209,7 +1209,7 @@ def fingerprints(payload: &ByteBuffer) -> str {
     val hello = unwrap(tls_parse_client_hello(record.payload))
     val ja3 = tls_calculate_ja3(hello)              // .ja3_str, .ja3_hash
     val ja4 = tls_calculate_ja4(hello, false)       // .ja4
-    ja3.ja3_hash + " " + ja4.ja4
+    return ja3.ja3_hash + " " + ja4.ja4
 }
 ```
 
@@ -1247,7 +1247,7 @@ result back tied to its call:
 bring std.llm
 
 def run_my_tool(name: &str, arguments_json: &str) -> str {
-    name + " was called with " + arguments_json
+    return name + " was called with " + arguments_json
 }
 
 def tool_turn(client: &LlmClient, messages: &mut list<LlmMessage>, tools_json: &str) -> i64 {
@@ -1258,7 +1258,7 @@ def tool_turn(client: &LlmClient, messages: &mut list<LlmMessage>, tools_json: &
         val call = list_get(calls, 0)
         list_push(messages, llm_tool_result(call.id, run_my_tool(call.name, call.arguments_json)));
     }
-    list_len(calls)
+    return list_len(calls)
 }
 ```
 
@@ -1306,7 +1306,7 @@ def improve(program: MetaProgram) -> result<MetaProgram, str> effect reflect, al
     val report = meta_report(program)?
     for f in report.functions { println(f.name + " gives " + f.returns) }
     val better = meta_replace_function(program, "twice", "pub def twice(v: i64) -> i64 { v + v }")?
-    meta_add(better, "def four_times(v: i64) -> i64 { twice(twice(v)) }")
+    return meta_add(better, "def four_times(v: i64) -> i64 { twice(twice(v)) }")
 }
 ```
 
@@ -1444,7 +1444,7 @@ def drive(commands: list<Twist>) -> Twist effect alloc, throw {
         out = drive_step(&mut guard, now)            // publish this on /cmd_vel
         now = now + 50000000
     }
-    out
+    return out
 }
 ```
 
@@ -1671,7 +1671,7 @@ def meta_round(net: &mut Network, opt: &mut AdamW, tasks: list<FewShotTask>, new
     val loss = meta_learn(net, opt, tasks, 0.01, 3, MetaMethod.Maml)   // three inner steps of 0.01
     val fitted = adapt_network(net, new_task.0, new_task.1, 0.01, 3)   // support inputs and targets
     println("loss after adapting " + to_str(loss))
-    net_loss(fitted, new_task.2, new_task.3)
+    return net_loss(fitted, new_task.2, new_task.3)
 }
 ```
 
@@ -1737,7 +1737,7 @@ def tune(host: EvolveHost, template: str) -> i64 effect io, alloc {
         evolve_fill(template, gains[i])                     // {0} and {1} in the template
     })
     for o in outcomes { if o.accepted { return o.generation } }
-    evolve_generation(host)
+    return evolve_generation(host)
 }
 ```
 
@@ -1753,14 +1753,14 @@ bring std.evolve
 
 def upgrade(host: &EvolveHost, judge: str, candidate: str) -> result<bool, str> effect io, alloc {
     evolve_judge(host, judge, 16)?;                        // `judge` is a program: see the link
-    ok(evolve_try(host, candidate).accepted)
+    return ok(evolve_try(host, candidate).accepted)
 }
 
 // `cost` is what came of one piece of work, such as the minutes it took; 0 is perfect.
 def finished(host: &EvolveHost, cost: f64) -> result<bool, str> effect io, alloc {
     val undone = evolve_report(host, cost)?
     if undone { println("the last upgrade made things worse and was undone") }
-    ok(undone)
+    return ok(undone)
 }
 ```
 
@@ -1814,7 +1814,7 @@ def read_sensor(port: &mut Serial) -> result<i64, str> effect fs, alloc, random,
     val link = packet_link()
     val answer = link_ask(&mut link, port, 1, [7], 200, 5)?        // kind 1, payload 7: 5 tries of 200 ms
     println("sent again " + to_str(link.resent) + " times")
-    ok(answer[0] * 256 + answer[1])
+    return ok(answer[0] * 256 + answer[1])
 }
 ```
 
@@ -2036,7 +2036,7 @@ def ranges(errors: list<f64>, answers: list<f64>, truths: list<f64>) -> i64 effe
         adaptive_level_update(&mut level, holds)
         list_push(errors, abs(answers[i] - truths[i]))
     }
-    held
+    return held
 }
 
 // Position and speed from a position sensor, ten times a second.
@@ -2046,7 +2046,7 @@ def follow(measured: list<f64>) -> list<f64> effect alloc, throw {
         kalman_predict(&mut filter, [1.0, 0.1, 0.0, 1.0], [0.0001, 0.0, 0.0, 0.01])
         kalman_update(&mut filter, [1.0, 0.0], [0.25], [m])
     }
-    filter.state
+    return filter.state
 }
 ```
 

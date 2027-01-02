@@ -7,13 +7,15 @@ from urllib.parse import parse_qs, urlsplit
 import yaml
 
 from pupil import GATE, Failure
-from pupil_watch import ANSWERS, AREAS, MARK, Watch, areas
+from pupil_watch import ANSWERS, AREAS, GREETING, MARK, Watch, areas
 
 LOST = "The job was not acquired by Runner of type hosted even after multiple attempts"
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class Results(unittest.TestCase):
+class Repo(unittest.TestCase):
+    """GitHub as a pull request of a guest sees it: one CI run, its jobs and the comments."""
+
     def setUp(self):
         self.run = dict(id=117, run_attempt=1, status="completed", conclusion="failure", event="pull_request",
                         path=".github/workflows/ci.yml", head_sha="a" * 40, head_branch="work",
@@ -22,7 +24,10 @@ class Results(unittest.TestCase):
                           steps=[dict(name="Run tests", conclusion="failure")]),
                      dict(name=GATE, id=9, conclusion="failure", steps=[])]
         self.notes = {1: ["cargo test --test byte_streams"]}
-        self.prs = [dict(number=3, base={"ref": "master"}, head=dict(sha="a" * 40, repo={"id": 24}))]
+        self.prs = [dict(number=3, base={"ref": "master", "repo": {"default_branch": "master"}},
+                         head=dict(sha="a" * 40, repo={"id": 24}), labels=[{"name": "area: compiler"}],
+                         author_association="CONTRIBUTOR", user={"type": "User"})]
+        self.files = ["src/parser/lexer.rs", "src/parser/parse.rs", "docs/SPEC.md"]
         self.comments = []
         self.writes = []
         self.watch = Watch("team/iris", self.request)
@@ -43,11 +48,15 @@ class Results(unittest.TestCase):
             return self.prs
         if path == "repos/team/iris/issues/3/comments":
             return self.comments
+        if path == "repos/team/iris/pulls/3/files":
+            return [{"filename": name} for name in self.files]
         raise AssertionError(endpoint)
 
     def finish(self, attempt=1):
         self.watch.finished({"workflow_run": {"id": 117, "run_attempt": attempt}})
 
+
+class Results(Repo):
     def test_failure_is_told_once_and_kept_up_to_date(self):
         self.finish()
         (method, endpoint, body), = self.writes
@@ -117,19 +126,58 @@ class Results(unittest.TestCase):
         self.assertIn("Run tests", self.writes[0][2]["body"])
 
 
-class Sorting(unittest.TestCase):
+class Sorting(Repo):
+    """A pull request gets labels and a welcome when a CI run of it ends."""
+
+    def setUp(self):
+        super().setUp()
+        self.run["conclusion"] = "success"
+        self.prs[0].update(labels=[{"name": "dependencies"}], author_association="FIRST_TIME_CONTRIBUTOR")
+
+    def test_welcome_and_labels_once(self):
+        self.finish()
+        self.assertEqual(self.writes[0], ("POST", "repos/team/iris/issues/3/labels",
+                                          {"labels": ["area: compiler", "documentation"]}))
+        (method, endpoint, body) = self.writes[1]
+        self.assertEqual((method, endpoint), ("POST", "repos/team/iris/issues/3/comments"))
+        self.assertTrue(body["body"].startswith(GREETING))
+        self.assertIn("first contribution", body["body"])
+        # The next run finds both, and nothing more is written.
+        self.prs[0]["labels"].append({"name": "documentation"})
+        self.comments = [dict(id=8, user={"login": "github-actions[bot]"}, body=body["body"])]
+        self.writes.clear()
+        self.finish()
+        self.assertEqual(self.writes, [])
+
+    def test_no_welcome_for_others_and_bots(self):
+        for change in (dict(author_association="CONTRIBUTOR"), dict(user={"type": "Bot"})):
+            self.prs[0].update(change)
+            self.writes.clear()
+            self.finish()
+            self.assertEqual([w[1] for w in self.writes], ["repos/team/iris/issues/3/labels"])
+
+    def test_a_run_waiting_for_approval_sorts_too(self):
+        self.run["conclusion"] = "action_required"
+        self.finish()
+        self.assertEqual(len(self.writes), 2)
+
+    def test_not_for_other_workflows_or_an_old_revision(self):
+        self.run["path"] = ".github/workflows/nightly.yml"
+        self.finish()
+        self.run["path"] = ".github/workflows/ci.yml"
+        self.prs[0]["head"]["sha"] = "b" * 40
+        self.finish()
+        self.assertEqual(self.writes, [])
+
+
+class Areas(unittest.TestCase):
     def setUp(self):
         self.writes = []
         self.files = ["src/parser/lexer.rs", "src/parser/parse.rs", "docs/SPEC.md"]
         self.watch = Watch("team/iris", self.request)
-        self.event = dict(action="opened", pull_request=dict(
-            number=3, author_association="FIRST_TIME_CONTRIBUTOR", user={"type": "User"},
-            base={"repo": {"default_branch": "master"}}))
 
     def request(self, method, endpoint, body=None):
-        if method == "GET":
-            self.assertTrue(endpoint.startswith("repos/team/iris/pulls/3/files"))
-            return [{"filename": name} for name in self.files]
+        self.assertNotEqual(method, "GET")
         self.writes.append((endpoint, body))
         return {}
 
@@ -153,17 +201,6 @@ class Sorting(unittest.TestCase):
                  for path in (ROOT / top).rglob("*") if path.is_file()] + ["build.rs", "build_ros2_bridge.py"]
         for label, pattern in AREAS:
             self.assertTrue(any(re.match(pattern, name) for name in files), label)
-
-    def test_welcome_only_the_first_time(self):
-        self.watch.pull_request(self.event)
-        self.assertEqual(self.writes[0], ("repos/team/iris/issues/3/labels", {"labels": ["area: compiler", "documentation"]}))
-        self.assertIn("first contribution", self.writes[1][1]["body"])
-        for change in (dict(action="reopened"),
-                       dict(pull_request=dict(self.event["pull_request"], author_association="CONTRIBUTOR")),
-                       dict(pull_request=dict(self.event["pull_request"], user={"type": "Bot"}))):
-            self.writes.clear()
-            self.watch.pull_request(dict(self.event, **change))
-            self.assertEqual(len(self.writes), 1)
 
     def test_answers_of_the_forms_become_labels(self):
         body = "### System\r\n\r\nLinux ARM64\r\n\r\n### Where does it happen?\r\n\r\nOnly in the interpreter\r\n"

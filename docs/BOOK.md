@@ -217,7 +217,7 @@ Start with a small program that checks its own output. Save it as `hello.iris`. 
 
 ```iris
 def greet(name: str) -> str {
-    f"Hello, {name}!"
+    return f"Hello, {name}!"
 }
 
 def main() -> i64 {
@@ -730,15 +730,15 @@ IRIS implements **IR-level tail-call optimization (`TailCallPass`)** inside the 
 
 ```iris
 def sum_tail(n: i64, acc: i64) -> i64 {
-    if n <= 0 {
+    return if n <= 0 {
         acc
     } else {
         sum_tail(n - 1, acc + n)
     }
 }
 
-def is_even(n: i64) -> bool { if n == 0 { true } else { is_odd(n - 1) } }
-def is_odd(n: i64) -> bool { if n == 0 { false } else { is_even(n - 1) } }
+def is_even(n: i64) -> bool { return if n == 0 { true } else { is_odd(n - 1) } }
+def is_odd(n: i64) -> bool { return if n == 0 { false } else { is_even(n - 1) } }
 
 def main() -> i64 {
     val total = sum_tail(50000, 0)
@@ -1874,11 +1874,11 @@ record Counter { n: i64 }
 
 def bump(c: &mut Counter) -> i64 {
     c.n += 1
-    0
+    return 0
 }
 
 def apply(c: &mut Counter, update: |&mut Counter| -> i64) -> i64 {
-    update(c)
+    return update(c)
 }
 
 def main() -> i64 {
@@ -3147,13 +3147,13 @@ A system that updates its own logic in production cannot rely on guesswork or un
 // Tasks: triple a number that nobody saw before.
 record World { asked: i64, off: f64, done: bool }
 
-def begin(seed: i64) -> World { World { asked: seed % 601 - 300, off: 0.0, done: false } }
-def observe(w: World) -> i64 { w.asked }
+def begin(seed: i64) -> World { return World { asked: seed % 601 - 300, off: 0.0, done: false } }
+def observe(w: World) -> i64 { return w.asked }
 def advance(w: World, answer: i64) -> World {
-    World { asked: w.asked, off: abs((answer - 3 * w.asked) to f64), done: true }
+    return World { asked: w.asked, off: abs((answer - 3 * w.asked) to f64), done: true }
 }
-def done(w: World) -> bool { w.done }
-def cost(w: World) -> f64 { w.off }
+def done(w: World) -> bool { return w.done }
+def cost(w: World) -> f64 { return w.off }
 
 def main() -> i64 {
     // What the gates do with a policy that answers `3 * x`:
@@ -3163,7 +3163,7 @@ def main() -> i64 {
         w = advance(w, 3 * x)
     }
     assert(cost(w) == 0.0)
-    0
+    return 0
 }
 ```
 

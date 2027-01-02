@@ -36,7 +36,7 @@ Maintainers are people with write access. Others than these and the author of th
 
 The workflow **Pupil watch** runs the script of the default branch. It reads what GitHub knows about a pull request and never its files, so a contribution cannot run anything with its permissions.
 
-- **A new pull request** gets labels for the parts it changes. The first one of a contributor also gets a welcome that explains the checks and the review.
+- **A pull request** gets labels for the parts it changes when a CI run of it ends, if it has none of these labels yet. The first one of a contributor also gets a welcome that explains the checks and the review. Pupil waits for CI because GitHub does not run `pull_request_target` in a public repository without a policy that allows it.
 - **A new issue** gets labels for the system and backend chosen in the form.
 - **Failed checks** are told in one comment on the pull request, which is kept up to date. A pull request that is green from the start gets none.
 - **Jobs that got no machine from GitHub,** as happens with macOS, are started again when nothing else has failed, until the workflow ran five times. This also covers Nightly, Runtime Soak and the smoke tests, but not releases.
